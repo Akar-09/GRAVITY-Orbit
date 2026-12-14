@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+
+# Frontend build & test artifacts
+dist/
+dist-ssr/
+coverage/
+*.tsbuildinfo
+
+# Rust / Tauri build output
+src-tauri/target/
+dist-release/*.exe
+dist-release/*.zip
+
+# Local databases & logs (never commit runtime data)
+*.db
+*.db-wal
+*.db-shm
+*.log
+logs/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Environment overrides
+.env
+.env.*
+!.env.example

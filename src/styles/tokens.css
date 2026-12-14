@@ -1,0 +1,166 @@
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  /* Core Palette — GRAVITY Orbit Dark Theme */
+  --color-bg-canvas: #0b0f19;
+  --color-bg-header: #0b0e18;
+  --color-bg-hero: #0a0e18;
+  --color-bg-surface: #131826;
+  --color-bg-elevated: #1b2235;
+  --color-bg-elevated-hover: #242e47;
+  --color-bg-subtle: #0f1421;
+  --color-bg-modal-backdrop: rgba(5, 8, 15, 0.76);
+
+  /* Borders & Dividers */
+  --color-border-subtle: #232c42;
+  --color-border-strong: #323f5c;
+  --color-border-accent: rgba(169, 155, 255, 0.45);
+
+  /* Brand & Semantic Status */
+  --color-accent: #b3a6ff;
+  --color-accent-hover: #c3b8ff;
+  --color-accent-soft: rgba(169, 155, 255, 0.15);
+  --color-accent-text: #b7abff;
+  --color-accent-ink: #0b0f19;
+
+  --color-positive: #3dd9a0;
+  --color-positive-soft: rgba(61, 217, 160, 0.14);
+
+  --color-negative: #ff858d;
+  --color-negative-soft: rgba(255, 133, 141, 0.14);
+
+  /* Final destructive button ONLY (confirm.png) */
+  --color-destructive-solid: #f48e96;
+  --color-destructive-solid-hover: #ffa0a8;
+  --color-destructive-ink: #14090c;
+
+  --color-warning: #f5c469;
+  --color-warning-soft: rgba(245, 196, 105, 0.14);
+  --color-warning-banner-bg: rgba(52, 41, 24, 0.72);
+  --color-warning-banner-border: rgba(245, 196, 105, 0.34);
+
+  /* Cleanup Summary Card (Mint Accent) */
+  --color-cleanup-card-bg: rgba(19, 51, 47, 0.56);
+  --color-cleanup-card-border: rgba(62, 217, 160, 0.24);
+  --color-cleanup-icon-bg: rgba(61, 217, 160, 0.16);
+  --color-cleanup-accent: #4ee0b3;
+
+  /* Typography Colors */
+  --color-text-primary: #f2f1ff;
+  --color-text-secondary: #959eb5;
+  --color-text-muted: #7e879e;
+
+  /* Scrollbar */
+  --color-scrollbar-thumb: #273147;
+  --color-scrollbar-thumb-hover: #384664;
+
+  /* Typography Families */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, monospace;
+
+  /* Spacing & Sizing */
+  --titlebar-height: 60px;
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
+
+  /* Transitions */
+  --transition-fast: 140ms cubic-bezier(0.2, 0, 0, 1);
+  --transition-normal: 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  /* Core Palette — GRAVITY Orbit Light Theme (keeping dark header & dark Orbit hero sky) */
+  --color-bg-canvas: #f3f5fa;
+  --color-bg-header: #0b0e18;
+  --color-bg-hero: #0a0e18;
+  --color-bg-surface: #ffffff;
+  --color-bg-elevated: #eaeef7;
+  --color-bg-elevated-hover: #dfe5f2;
+  --color-bg-subtle: #eef1f8;
+  --color-bg-modal-backdrop: rgba(11, 15, 25, 0.58);
+
+  /* Borders & Dividers */
+  --color-border-subtle: #dce2ef;
+  --color-border-strong: #c4cde1;
+  --color-border-accent: rgba(92, 71, 232, 0.42);
+
+  /* Brand & Semantic Status */
+  --color-accent: #a899ff;
+  --color-accent-hover: #9786ff;
+  --color-accent-soft: rgba(98, 78, 235, 0.12);
+  --color-accent-text: #513de0;
+  --color-accent-ink: #0b0f19;
+
+  --color-positive: #0c7b54;
+  --color-positive-soft: rgba(12, 123, 84, 0.12);
+
+  --color-negative: #c42536;
+  --color-negative-soft: rgba(196, 37, 54, 0.1);
+
+  --color-destructive-solid: #e86b76;
+  --color-destructive-solid-hover: #dc5864;
+  --color-destructive-ink: #14080a;
+
+  --color-warning: #8f5205;
+  --color-warning-soft: rgba(235, 162, 63, 0.16);
+  --color-warning-banner-bg: #fdf5e8;
+  --color-warning-banner-border: #edd0a3;
+
+  /* Cleanup Summary Card (Mint Accent in Light Theme, matching light.png) */
+  --color-cleanup-card-bg: #e8f7f0;
+  --color-cleanup-card-border: #bfe8d6;
+  --color-cleanup-icon-bg: #d1efe1;
+  --color-cleanup-accent: #0c7852;
+
+  /* Typography Colors (>= 4.5:1 WCAG AA/AAA on #FFFFFF and #F3F5FA) */
+  --color-text-primary: #111625;
+  --color-text-secondary: #535e76;
+  --color-text-muted: #69748d;
+
+  /* Scrollbar */
+  --color-scrollbar-thumb: #c5cde0;
+  --color-scrollbar-thumb-hover: #aab5ce;
+}
+
+/* Density Variants */
+[data-density="compact"] {
+  --card-padding: 16px;
+  --section-gap: 16px;
+}
+
+[data-density="comfortable"] {
+  --card-padding: 22px;
+  --section-gap: 20px;
+}
+
+/* Motion Accessibility */
+@media (prefers-reduced-motion: reduce) {
+  [data-motion="system"] {
+    --transition-fast: 0ms linear;
+    --transition-normal: 0ms linear;
+  }
+
+  [data-motion="system"] .animate-pulse,
+  [data-motion="system"] .animate-spin,
+  [data-motion="system"] .orbit-scan-sweep {
+    animation: none !important;
+  }
+}
+
+[data-motion="reduced"] {
+  --transition-fast: 0ms linear;
+  --transition-normal: 0ms linear;
+}
+
+[data-motion="reduced"] .animate-pulse,
+[data-motion="reduced"] .animate-spin,
+[data-motion="reduced"] .orbit-scan-sweep {
+  animation: none !important;
+}
+
+[data-motion="full"] {
+  --transition-fast: 140ms cubic-bezier(0.2, 0, 0, 1);
+  --transition-normal: 200ms cubic-bezier(0.2, 0, 0, 1);
+}

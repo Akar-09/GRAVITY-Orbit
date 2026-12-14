@@ -6,28 +6,38 @@
 
 **Find out where your disk space went.**
 
-[![Version 1.2.0](https://img.shields.io/badge/Orbit-v1.2.0-a897ff?style=for-the-badge)](https://github.com/mahamadmahsn763-commits/GRAVITY-Orbit/releases/tag/v1.2.0)
-[![Windows 10 and 11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-6685e5?style=for-the-badge)](https://github.com/mahamadmahsn763-commits/GRAVITY-Orbit/releases/download/v1.2.0/GRAVITY_1.2.0-orbit_x64-setup-UNSIGNED.exe)
-![Light and dark modes](https://img.shields.io/badge/Themes-Light%20%2B%20Dark-37d6aa?style=for-the-badge)
+[![Version 1.2.0](https://img.shields.io/badge/Orbit-v1.2.0-a897ff?style=for-the-badge)](../../releases/latest)
+[![Windows 10 and 11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-6685e5?style=for-the-badge)](../../releases/latest)
+[![Light and dark modes](https://img.shields.io/badge/Themes-Light%20%2B%20Dark-37d6aa?style=for-the-badge)](#screenshots)
 
-### [↓ Download GRAVITY for Windows (.exe)](https://github.com/mahamadmahsn763-commits/GRAVITY-Orbit/releases/download/v1.2.0/GRAVITY_1.2.0-orbit_x64-setup-UNSIGNED.exe)
+### [↓ Download GRAVITY for Windows](../../releases/latest)
 
-**5.58 MiB** · Unsigned installer · No account required
+Unsigned Windows x64 installer · No account required
 
-[Quick start](#quick-start) · [Release notes](https://github.com/mahamadmahsn763-commits/GRAVITY-Orbit/releases/tag/v1.2.0) · [SHA-256](https://github.com/mahamadmahsn763-commits/GRAVITY-Orbit/releases/download/v1.2.0/GRAVITY_1.2.0-orbit_x64-setup-UNSIGNED.exe.sha256)
+[Quick start](#quick-start) · [Screenshots](#screenshots) · [Release notes](../../releases/latest) · [SHA-256](../../releases/latest)
 
 </div>
 
-GRAVITY shows which folders use the most space, what grew since your last scan, and which temporary files you can review for cleanup.
+[![GRAVITY Orbit showing free space, the largest folders and temporary files on a test drive](assets/orbit.png)](assets/orbit.png)
 
 ## Quick start
 
-1. **Choose your drive.** Open the [Windows installer](https://github.com/mahamadmahsn763-commits/GRAVITY-Orbit/releases/download/v1.2.0/GRAVITY_1.2.0-orbit_x64-setup-UNSIGNED.exe) and follow the setup steps. In **My drive**, select a drive and click **Scan drive**. Scanning leaves your files in place.
+1. **Choose your drive.** Download the `.exe` from [Releases](../../releases/latest) and follow the setup steps. In **My drive**, select a drive and click **Scan drive**. Scanning leaves your files in place.
 2. **Find the biggest folders.** Click a folder beside the planet or switch to **Size map**. Open **Files** to sort by size or show an item in Windows Explorer.
 3. **Track what grows.** Open **Changes** and save a starting scan. When free space drops, scan again and compare the two results.
 4. **Review temporary files.** In **Cleanup**, scan for suggestions. Each item starts unchecked. Select only the files you recognize and check the full paths before confirming.
 
 > **Permanent deletion cannot be undone.** If you're unsure, leave the file unchecked. A same-drive **Quarantine** keeps eligible files available to restore and usually leaves free space unchanged.
+
+## Screenshots
+
+These screenshots show GRAVITY v1.2.0 on a test drive. Click any image for a closer look.
+
+| My drive · Light theme | Files · Inspect a folder |
+| :---: | :---: |
+| [![My drive in light mode](assets/light.png)](assets/light.png) | [![Files with sizes and guidance for installed games](assets/files.png)](assets/files.png) |
+| **Changes · Compare saved scans** | **Cleanup · Review and restore** |
+| [![Folder growth between two scans](assets/changes.png)](assets/changes.png) | [![Temporary files, measured free space and the quarantine vault](assets/cleanup.png)](assets/cleanup.png) |
 
 ## Keyboard shortcuts
 
@@ -39,21 +49,49 @@ GRAVITY shows which folders use the most space, what grew since your last scan, 
 
 - **Windows 10 or 11, x64.** Setup may need internet access to install Microsoft Edge WebView2. Drive scans and saved comparisons work offline.
 - **Unsigned build.** Windows may show an unknown publisher warning. Only run the installer if you trust its source.
-- **Choose the `.exe`** on the [release page](https://github.com/mahamadmahsn763-commits/GRAVITY-Orbit/releases/tag/v1.2.0). GitHub's automatic ZIP and TAR archives contain the guide and icon.
+- **Choose the `.exe`** on the [release page](../../releases/latest). GitHub's automatic ZIP and TAR archives contain the source code.
 
-<details>
-<summary><strong>Verify the download with SHA-256</strong></summary>
+## Build from source
 
-Open PowerShell in the folder containing the installer and run
+GRAVITY uses Tauri v2, Rust, React, TypeScript, Vite, Tailwind CSS, SQLite, ECharts, Lucide and Zustand.
+
+**Prerequisites**: Windows x64, Node.js with npm, Rust (stable, MSVC target), Microsoft Visual Studio Build Tools with Desktop development with C++, and Microsoft Edge WebView2.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\GRAVITY_1.2.0-orbit_x64-setup-UNSIGNED.exe'
+npm ci
+npm run tauri dev
 ```
 
-Compare the result with the [checksum file](https://github.com/mahamadmahsn763-commits/GRAVITY-Orbit/releases/download/v1.2.0/GRAVITY_1.2.0-orbit_x64-setup-UNSIGNED.exe.sha256). If they differ, do not run the installer.
+To compile an unsigned Windows installer:
 
-```text
-1677e528a8bd327fd2d8b1af5846c564cbb39a72095e8b2cf48c8e6876245dea
+```powershell
+npm run tauri build -- --bundles nsis
 ```
 
-</details>
+The generated installer is in `src-tauri/target/release/bundle/nsis/`.
+
+### Tests
+
+```powershell
+npm run typecheck
+npm run lint
+npm run test -- --run
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+See [architecture](docs/ARCHITECTURE.md), [design system](docs/DESIGN_SYSTEM.md), and [product vision](docs/PRODUCT_VISION.md).
+
+## Privacy
+
+Drive scans and saved comparisons work locally. Optional AI summaries require explicit configuration and consent. The public project contains source code and screenshots of a test drive; real machine-specific reports and development logs are excluded.
+
+## Download integrity
+
+Each published installer should include a SHA-256 checksum on the [release page](../../releases/latest). Verify it with PowerShell before running an unsigned installer:
+
+```powershell
+Get-FileHash -Algorithm SHA256 -Path .\GRAVITY_1.2.0*
+```
+
+Compare the installer hash with its accompanying checksum.
+
