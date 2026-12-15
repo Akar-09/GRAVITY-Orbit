@@ -579,7 +579,7 @@ impl crate::platform::DriveProvider for LinuxDriveProvider {
         let raw_mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| {
             crate::domain::error::AppError::drive_query(
                 "Failed reading /proc/self/mountinfo on Linux.",
-                e.raw_os_error().map(|c| c as u32),
+                Some(e.to_string()),
             )
         })?;
 

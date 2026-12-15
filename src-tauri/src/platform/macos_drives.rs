@@ -473,7 +473,7 @@ impl crate::platform::DriveProvider for MacosDriveProvider {
             let err = std::io::Error::last_os_error();
             return Err(crate::domain::error::AppError::drive_query(
                 "Failed enumerating mounted macOS filesystems via getfsstat.",
-                err.raw_os_error().map(|c| c as u32),
+                Some(err.to_string()),
             ));
         }
 
@@ -486,7 +486,7 @@ impl crate::platform::DriveProvider for MacosDriveProvider {
             let err = std::io::Error::last_os_error();
             return Err(crate::domain::error::AppError::drive_query(
                 "Failed reading mounted macOS filesystem records.",
-                err.raw_os_error().map(|c| c as u32),
+                Some(err.to_string()),
             ));
         }
 

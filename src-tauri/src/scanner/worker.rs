@@ -824,12 +824,15 @@ fn trigger_disconnect(
 mod tests {
     use super::*;
     use crate::domain::drive::compute_volume_wide_capacity;
+    #[cfg(windows)]
     use crate::domain::explorer::{ExplorerListingRequest, ExplorerSortField, SortDirection};
     use crate::platform::fs_reader::RawDirEntry;
     #[cfg(windows)]
     use crate::platform::WindowsFsEntryReader;
     use std::ffi::OsString;
+    #[cfg(windows)]
     use std::fs;
+    #[cfg(windows)]
     use std::process::Command;
 
     #[cfg(windows)]

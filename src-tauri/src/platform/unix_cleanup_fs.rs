@@ -30,6 +30,7 @@ mod imp {
     use std::process::{Command, Stdio};
     use std::sync::Arc;
 
+    #[cfg(not(target_os = "macos"))]
     use super::encode_posix_file_uri;
     use crate::domain::platform::{
         has_non_utf8_placeholder_marker, is_same_or_descendant_key, normalize_path_key_for_os,
@@ -271,7 +272,27 @@ mod imp {
                             libc::ELOOP => {
                                 CleanupFsError::ReparsePointDetected(cur_path.display().to_string())
                             }
-                            libc::ENOENT | libc::ENOTDIR => CleanupFsError::NotFound,
+                            libc::ENOTDIR => {
+                                let mut probe_st: libc::stat = unsafe { std::mem::zeroed() };
+                                let probe_rc = unsafe {
+                                    libc::fstatat(
+                                        std::os::fd::AsRawFd::as_raw_fd(&cur_fd),
+                                        c_seg.as_ptr(),
+                                        &mut probe_st,
+                                        libc::AT_SYMLINK_NOFOLLOW,
+                                    )
+                                };
+                                if probe_rc == 0
+                                    && (probe_st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                                {
+                                    CleanupFsError::ReparsePointDetected(
+                                        cur_path.display().to_string(),
+                                    )
+                                } else {
+                                    CleanupFsError::NotFound
+                                }
+                            }
+                            libc::ENOENT => CleanupFsError::NotFound,
                             libc::EACCES | libc::EPERM => {
                                 CleanupFsError::AccessDenied(cur_path.display().to_string())
                             }
@@ -752,7 +773,7 @@ mod tests {
             CleanupFsError, CleanupFsOps, VerifiedMoveEntryKind, VerifiedMoveTarget,
             VerifiedRegularFileTarget,
         };
-        use crate::platform::provider::MockDriveProvider;
+        use crate::platform::provider::mock::MockDriveProvider;
         use crate::platform::DriveProvider;
 
         let tmp = tempfile::tempdir().expect("tempdir");

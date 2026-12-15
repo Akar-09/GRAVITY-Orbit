@@ -172,9 +172,10 @@ mod imp {
     use super::extract_descendant_mounts_from_linux_mountinfo;
     use super::{
         compute_posix_allocated_bytes, evaluate_unix_subdir_boundary_with_mounts,
-        is_macos_dataless_flag, is_strict_descendant_posix_bytes,
-        normalize_mount_bytes_for_boundary, UnixDirBoundaryDecision,
+        is_macos_dataless_flag, UnixDirBoundaryDecision,
     };
+    #[cfg(target_os = "macos")]
+    use super::{is_strict_descendant_posix_bytes, normalize_mount_bytes_for_boundary};
     use crate::domain::platform::HostOsFamily;
     use crate::domain::scan::SkipReason;
     use crate::platform::fs_reader::{
@@ -280,19 +281,24 @@ mod imp {
     }
 
     fn compute_allowed_devs_for_root(scan_mount_root: &Path, root_st_dev: u64) -> Vec<u64> {
-        let mut devs = vec![root_st_dev];
         #[cfg(target_os = "macos")]
-        if scan_mount_root == Path::new("/") {
-            if let Ok(st_data) = lstat_path(Path::new("/System/Volumes/Data")) {
-                let d = st_data.st_dev as u64;
-                if !devs.contains(&d) {
-                    devs.push(d);
+        {
+            let mut devs = vec![root_st_dev];
+            if scan_mount_root == Path::new("/") {
+                if let Ok(st_data) = lstat_path(Path::new("/System/Volumes/Data")) {
+                    let d = st_data.st_dev as u64;
+                    if !devs.contains(&d) {
+                        devs.push(d);
+                    }
                 }
             }
+            devs
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = scan_mount_root;
-        devs
+        {
+            let _ = scan_mount_root;
+            vec![root_st_dev]
+        }
     }
 
     fn map_open_errno(errno: i32, dir: &Path, scan_mount_root: &Path) -> DirReadError {
@@ -451,6 +457,20 @@ mod imp {
                     let errno = std::io::Error::last_os_error()
                         .raw_os_error()
                         .unwrap_or(libc::EIO);
+                    if errno == libc::ENOTDIR {
+                        let mut probe_st: libc::stat = unsafe { std::mem::zeroed() };
+                        let probe_rc = unsafe {
+                            libc::fstatat(
+                                cur_fd.as_raw_fd(),
+                                c_seg.as_ptr(),
+                                &mut probe_st,
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        };
+                        if probe_rc == 0 && (probe_st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                            return Err(map_open_errno(libc::ELOOP, &cur_path, &self.mount_root));
+                        }
+                    }
                     return Err(map_open_errno(errno, &cur_path, &self.mount_root));
                 }
                 let next_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
@@ -889,6 +909,7 @@ mod tests {
         use super::super::{UnixFsEntryReader, UnixScanSessionReader};
         use crate::domain::drive::{DriveType, StableIdKind, VolumeInfo, VolumeStatus};
         use crate::domain::error::AppResult;
+        #[cfg(target_os = "linux")]
         use crate::domain::platform::HostOsFamily;
         use crate::platform::fs_reader::{DirReadError, FsEntryReader, ScannedNodeKind};
         use crate::platform::DriveProvider;
@@ -1125,7 +1146,7 @@ mod tests {
 
             let tree = out.tree_index.expect("tree index");
             let file_names: Vec<&str> = tree.dirs[0]
-                .top_files
+                .direct_files
                 .iter()
                 .map(|f| f.name.as_str())
                 .collect();

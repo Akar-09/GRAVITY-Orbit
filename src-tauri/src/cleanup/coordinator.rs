@@ -137,7 +137,7 @@ struct QuarantineDiskManifest {
     expected_file_id: Option<FileObjectId>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 type BeforeRegisterPreviewHook = Box<dyn FnOnce() + Send + Sync>;
 
 pub struct CleanupCoordinator {
@@ -159,7 +159,7 @@ pub struct CleanupCoordinator {
     safety_env: Mutex<Arc<dyn SafetyEnvironmentProvider>>,
     user_profile_override: Mutex<Option<PathBuf>>,
     system_temp_override: Mutex<Option<PathBuf>>,
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     before_register_preview_hook: Mutex<Option<BeforeRegisterPreviewHook>>,
     seq: AtomicU64,
 }
@@ -216,7 +216,7 @@ impl CleanupCoordinator {
             safety_env: Mutex::new(default_safety_env),
             user_profile_override: Mutex::new(None),
             system_temp_override: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, windows))]
             before_register_preview_hook: Mutex::new(None),
             seq: AtomicU64::new(1),
         })
@@ -392,7 +392,7 @@ impl CleanupCoordinator {
         cancel_token: &AtomicBool,
         session: StoredPreviewSession,
     ) -> bool {
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         if let Some(hook) = self
             .before_register_preview_hook
             .lock()
@@ -712,7 +712,7 @@ impl CleanupCoordinator {
         let _ = self.revoke_manual_sessions(None, volume_id);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     fn set_env_path_overrides_for_test(
         &self,
         user_profile: Option<PathBuf>,
@@ -785,7 +785,7 @@ impl CleanupCoordinator {
         Ok((CleanupOpGuard { coord: self }, token))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     fn set_before_register_preview_hook_for_test<F>(&self, hook: F)
     where
         F: FnOnce() + Send + Sync + 'static,

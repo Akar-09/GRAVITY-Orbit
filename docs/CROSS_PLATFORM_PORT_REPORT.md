@@ -82,7 +82,29 @@
 
 ---
 
-## 6. macOS Unsigned Testing Notice & Release Recommendation
+## 6. First Native CI Run (`49635800271`) Findings & Targeted Fixes (`v1.3.0-rc2-fix1`)
+
+GitHub Actions run [`49635800271`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49635800271) on approved build branch `ci/v1.3.0-rc2-native` (commit `71d3f046b721ba93f660d563bc64ffffa3674a45`) produced the following final job statuses:
+
+| Job | Runner | Final Status | Recorded Result |
+| --- | --- | --- | --- |
+| **Windows x64** ([`152868982321`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49635800271/job/152868982321)) | `windows-latest` | **PASS (`success`)** | Passed frontend gates, Rust fmt/Clippy/tests, path-remapped NSIS + portable build, isolated `--shutdown-existing` smoke check, and uploaded `gravity-1.3.0-windows-x64-unsigned` (`11,010,389` bytes). |
+| **Linux Ubuntu 24.04 `.deb`** ([`152868981733`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49635800271/job/152868981733)) | `ubuntu-24.04` | **FAIL (`failure`)** | Passed OS/arch check, WebKitGTK 4.1 deps, `53/53` Vitest, and `cargo fmt`; failed during `cargo clippy --all-targets -- -D warnings`. No `.deb` produced yet. |
+| **Linux Fedora 44 `.rpm`** ([`152868982578`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49635800271/job/152868982578)) | `fedora:44` container | **FAIL (`failure`)** | Passed OS/arch check, Fedora 44 `dnf` deps, `53/53` Vitest, and `cargo fmt`; failed during `cargo clippy --all-targets -- -D warnings`. No `.rpm` produced yet. |
+| **macOS 15 Apple Silicon** ([`152868982439`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49635800271/job/152868982439)) | `macos-15` (`arm64`) | **FAIL (`failure`)** | Passed `uname -m` (`arm64`), `53/53` Vitest, and `cargo fmt`; failed during `cargo clippy --all-targets -- -D warnings`. No `.dmg` produced yet. |
+| **macOS 15 Intel** ([`152868982396`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49635800271/job/152868982396)) | `macos-15-intel` (`x86_64`) | **FAIL (`failure`)** | Passed `uname -m` (`x86_64`), `53/53` Vitest, and `cargo fmt`; failed during `cargo clippy --all-targets -- -D warnings`. No `.dmg` produced yet. |
+
+Targeted fixes applied in `v1.3.0-rc2-fix1` (while keeping Clippy `-D warnings`, native Unix tests, and fail-closed read-only Linux/macOS capabilities intact):
+1. **`linux_drives.rs:582` & `macos_drives.rs:476,489`**: Converted OS `std::io::Error` into `Some(err.to_string())` (`Option<String>`) for `AppError::drive_query`.
+2. **`unix_tray.rs:73–76, 119–128`**: Replaced `.default_window_icon().cloned()` with an owned `Image<'static>` preserving exact RGBA dimensions (`Image::new_owned(img.rgba().to_vec(), img.width(), img.height())`) and converted the click guard to a `match` expression.
+3. **`unix_cleanup_fs.rs:33, 270–295, 755`**: Fixed mock import to `crate::platform::provider::mock::MockDriveProvider`, gated `encode_posix_file_uri` with `#[cfg(not(target_os = "macos"))]`, and disambiguated `ENOTDIR` symlinks via `fstatat(AT_SYMLINK_NOFOLLOW)` for BSD/Darwin parity.
+4. **`unix_fs.rs:170–178, 282–299, 450–468, 892, 1128`**: Fixed `DirNode.direct_files` in the Linux non-UTF-8 test, platform-split `is_strict_descendant_posix_bytes`/`normalize_mount_bytes_for_boundary` (`macos`), split `compute_allowed_devs_for_root` so Linux has zero `unused_mut`, gated `HostOsFamily` in `native_unix_tests` (`linux`), and added `ENOTDIR`-symlink disambiguation.
+5. **`scanner/worker.rs:827–835`**: Gated Windows-only test imports (`ExplorerListingRequest`, `ExplorerSortField`, `SortDirection`, `fs`, `Command`) with `#[cfg(windows)]`.
+6. **`cleanup/coordinator.rs` & `tests/unix_native_smoke.rs` (proactive second-round catches)**: Aligned `cleanup/coordinator.rs` Windows-only test hooks/helpers (`BeforeRegisterPreviewHook`, `before_register_preview_hook`, `set_env_path_overrides_for_test`, `set_before_register_preview_hook_for_test`) with `#[cfg(all(test, windows))]` so Unix Clippy reports zero dead code, and replaced `MockDriveProvider` in `tests/unix_native_smoke.rs` with a local `StaticVolumeProvider` so the integration test compiles cleanly against non-`#[cfg(test)]` `gravity_lib`.
+
+---
+
+## 7. macOS Unsigned Testing Notice & Release Recommendation
 
 - **macOS Signing / Notarization**: Unsigned macOS `.dmg` candidates produced by CI without Apple Developer credentials are strictly for **controlled testing**, not untrusted public distribution. Never instruct end users to disable Gatekeeper or SIP. Public macOS distribution requires Apple **Developer ID Application** code signing (`APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`) and Apple notarization (`APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_PATH` or `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`), verified with `codesign --verify --deep --strict` and `spctl -a -t exec -vv GRAVITY.app`.
-- **Recommendation**: **Hold public multi-OS release** until the owner authorizes a clean hosted CI run of `.github/workflows/ci-build.yml` (using the sanitized allowlisted tree from `GRAVITY-Orbit-v1.3.0-rc2-public-source.zip`, never private git history) on GitHub Actions so the real `ubuntu-24.04`, `fedora:44`, `macos-15`, and `macos-15-intel` jobs build, pass native tests and packaged launch checks, and deliver hash-verified `.deb`, `.rpm`, and `.dmg` installers into `dist-release/v1.3.0-rc2/`.
+- **Recommendation**: **Re-run `.github/workflows/ci-build.yml`** on the approved build branch `ci/v1.3.0-rc2-native` using the freshly audited `dist-release/v1.3.0-rc2-fix1/GRAVITY-Orbit-v1.3.0-rc2-fix1-public-source.zip` snapshot. Keep public release publishing on hold until all four native Linux/macOS jobs (`ubuntu-24.04`, `fedora:44`, `macos-15`, `macos-15-intel`) succeed and produce hash-verified `.deb`, `.rpm`, and `.dmg` installers.

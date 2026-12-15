@@ -10,6 +10,7 @@ use gravity_lib::detective::compare_snapshot_trees;
 use gravity_lib::domain::cleanup::CleanupConfirmationOperation;
 use gravity_lib::domain::detective::{SnapshotCaptureMode, SnapshotSaveOutcome};
 use gravity_lib::domain::drive::{DriveType, StableIdKind, VolumeInfo, VolumeStatus};
+use gravity_lib::domain::error::AppResult;
 use gravity_lib::domain::explorer::{
     ExplorerListingRequest, ExplorerSortField, LargestFilesRequest, LargestFilesScope,
     SortDirection,
@@ -23,11 +24,21 @@ use gravity_lib::platform::LinuxDriveProvider;
 #[cfg(target_os = "macos")]
 use gravity_lib::platform::MacosDriveProvider;
 use gravity_lib::platform::{
-    CleanupFsOps, DriveProvider, FsEntryReader, MockDriveProvider, UnixCleanupFs, UnixFsEntryReader,
+    CleanupFsOps, DriveProvider, FsEntryReader, UnixCleanupFs, UnixFsEntryReader,
 };
 use gravity_lib::scanner::tree_index::ScanTreeIndex;
 use gravity_lib::scanner::worker::{execute_volume_scan, ScanJobConfig};
 use gravity_lib::scanner::ScanCoordinator;
+
+struct StaticVolumeProvider {
+    volumes: Vec<VolumeInfo>,
+}
+
+impl DriveProvider for StaticVolumeProvider {
+    fn list_volumes(&self) -> AppResult<Vec<VolumeInfo>> {
+        Ok(self.volumes.clone())
+    }
+}
 
 #[test]
 fn native_unix_real_volume_discovery_reports_truthful_root_mount_and_capacity() {
@@ -120,7 +131,9 @@ fn native_unix_end_to_end_scan_cancel_drilldown_restart_diff_and_fail_closed_cle
         is_case_sensitive: Some(true),
     };
 
-    let drives: Arc<dyn DriveProvider> = Arc::new(MockDriveProvider::new(vec![vol.clone()]));
+    let drives: Arc<dyn DriveProvider> = Arc::new(StaticVolumeProvider {
+        volumes: vec![vol.clone()],
+    });
     let fs_reader: Arc<dyn FsEntryReader> = Arc::new(UnixFsEntryReader::new(Arc::clone(&drives)));
     let fs_ops: Arc<dyn CleanupFsOps> = Arc::new(UnixCleanupFs::new(Arc::clone(&drives)));
 

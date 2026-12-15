@@ -70,9 +70,9 @@ mod imp {
                 return host;
             };
 
-            let icon = app_handle
+            let icon: Image<'static> = app_handle
                 .default_window_icon()
-                .cloned()
+                .map(|img| Image::new_owned(img.rgba().to_vec(), img.width(), img.height()))
                 .unwrap_or_else(Self::fallback_orbit_rgba_icon);
 
             let action_for_menu = Arc::clone(&on_action);
@@ -116,17 +116,15 @@ mod imp {
                         }
                     }
                 })
-                .on_tray_icon_event(move |_tray, event| {
-                    if !cfg!(target_os = "macos") {
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        } = event
-                        {
-                            action_for_click(TrayAction::OpenMainWindow);
-                        }
+                .on_tray_icon_event(move |_tray, event| match event {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } if !cfg!(target_os = "macos") => {
+                        action_for_click(TrayAction::OpenMainWindow);
                     }
+                    _ => {}
                 });
 
             match builder.build(&app_handle) {
