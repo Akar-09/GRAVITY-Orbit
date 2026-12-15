@@ -17,6 +17,7 @@ import {
 import orbitGlacierUrl from "../../assets/orbit-glacier.webp";
 import orbitVioletUrl from "../../assets/orbit-violet.webp";
 import { formatBytesCompact } from "../../services/format/bytes";
+import { isPrimarySystemVolume } from "../../services/platform/platform";
 import type { VolumeInfo } from "../../types/drive";
 import type { FileCategory } from "../../types/explorer";
 import type { UnitSystem } from "../../types/settings";
@@ -151,11 +152,7 @@ function persistPlanetAssignment(
 }
 
 export function isWindowsSystemVolume(volume: VolumeInfo): boolean {
-  if (volume.driveLetter?.toUpperCase() === "C") {
-    return true;
-  }
-  const mp = volume.mountPoint.replace(/\//g, "\\").toUpperCase();
-  return mp === "C:\\" || mp === "C:";
+  return isPrimarySystemVolume(volume);
 }
 
 /**
@@ -457,12 +454,13 @@ export function detectGameFolderGuidance(
   folderPath: string,
   directFileNames: readonly string[] = [],
 ): GameFolderGuidance | null {
+  const isPosix = folderPath.startsWith("/");
   const clean = folderPath.replace(/\//g, "\\").replace(/\\+$/, "");
   const segs = clean.split("\\").filter((s) => s.length > 0);
   if (segs.length < 2) {
     return null;
   }
-  const dirSegs = segs.slice(1);
+  const dirSegs = isPosix ? segs : segs.slice(1);
   const low = dirSegs.map((s) => s.toLowerCase());
 
   const make = (gameTitle: string, launcherName: string): GameFolderGuidance => ({

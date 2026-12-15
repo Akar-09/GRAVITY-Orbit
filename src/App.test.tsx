@@ -2,7 +2,10 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { App } from "./App";
-import { useCleanupStore } from "./features/cleanup/cleanupStore";
+import {
+  setCleanupServiceForTests,
+  useCleanupStore,
+} from "./features/cleanup/cleanupStore";
 import { useManualDeleteStore } from "./features/cleanup/manualDeleteStore";
 import { useDetectiveStore } from "./features/detective/detectiveStore";
 import { useDriveStore } from "./features/drives/driveStore";
@@ -21,6 +24,7 @@ import type {
   SnapshotComparisonOverview,
   SnapshotSummary,
 } from "./types/detective";
+import type { FileSafetyInspectionItem } from "./types/cleanup";
 import type { VolumeInfo } from "./types/drive";
 import type { ExplorerListingResponse } from "./types/explorer";
 import { compareEstimateWithWindowsUsed, type ScanSummary } from "./types/scan";
@@ -176,6 +180,7 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
         schemaVersion: 2,
         osPlatform: "windows",
         telemetryEnabled: false,
+        capabilities: undefined,
       },
       isLoaded: true,
       isSaving: false,
@@ -337,6 +342,74 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
       true,
     );
 
+    setCleanupServiceForTests({
+      getCleanupOverview: async () => {
+        throw new Error("Unexpected real getCleanupOverview in App.test");
+      },
+      getVolumeRunway: async () => {
+        throw new Error("Unexpected real getVolumeRunway in App.test");
+      },
+      pickCleanupFolder: async () => null,
+      addCleanupScope: async () => {
+        throw new Error("Unexpected real addCleanupScope in App.test");
+      },
+      setCleanupScopeEnabled: async () => {
+        throw new Error("Unexpected real setCleanupScopeEnabled in App.test");
+      },
+      removeCleanupScope: async () => {
+        throw new Error("Unexpected real removeCleanupScope in App.test");
+      },
+      setCleanupQuarantineLocation: async () => {
+        throw new Error(
+          "Unexpected real setCleanupQuarantineLocation in App.test",
+        );
+      },
+      setCleanupStaleBuildDays: async () => {
+        throw new Error("Unexpected real setCleanupStaleBuildDays in App.test");
+      },
+      previewCleanupCandidates: async () => {
+        throw new Error("Unexpected real previewCleanupCandidates in App.test");
+      },
+      scanDriveCleanupCandidates: async () => {
+        throw new Error(
+          "Unexpected real scanDriveCleanupCandidates in App.test",
+        );
+      },
+      cancelCleanupOperation: async () => true,
+      prepareCleanupConfirmation: async (
+        previewId,
+        operation,
+        candidateIds,
+      ) => ({
+        confirmationId: `cconf-default-${operation}-${previewId}`,
+        previewId,
+        volumeId: READY_DRIVE_C.volumeId,
+        operation,
+        approvedCandidateIds: [...candidateIds],
+        totalAllocatedBytes: 0,
+        expiresInSecs: 300,
+      }),
+      revokeCleanupConfirmations: async () => 0,
+      revokeCleanupPreviewSession: async () => true,
+      executeCleanupMove: async () => {
+        throw new Error("Unexpected real executeCleanupMove in App.test");
+      },
+      executeCleanupDelete: async () => {
+        throw new Error("Unexpected real executeCleanupDelete in App.test");
+      },
+      restoreQuarantineItem: async () => {
+        throw new Error("Unexpected real restoreQuarantineItem in App.test");
+      },
+      inspectManualDeleteTargets: async () => {
+        throw new Error(
+          "Unexpected real inspectManualDeleteTargets in App.test",
+        );
+      },
+      executeManualDelete: async () => {
+        throw new Error("Unexpected real executeManualDelete in App.test");
+      },
+    });
+
     useCleanupStore.setState(
       {
         ...INITIAL_CLEANUP_STORE_STATE,
@@ -345,6 +418,10 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
         preview: null,
         previewByVolume: {},
         selectedCandidateIds: {},
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+        confirmSeq: 0,
         lastBatchReport: null,
         lastDeleteReport: null,
         pendingRestoreConflict: null,
@@ -352,6 +429,8 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
         isMutatingScope: false,
         isPreviewing: false,
         isScanningDrive: false,
+        scanningVolumeId: null,
+        activeVolumeId: null,
         isMoving: false,
         isDeleting: false,
         restoringItemId: null,
@@ -369,6 +448,11 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
         selectedByVolume: {},
         anchorPathKeyByVolume: {},
         deletedByVolumeScan: {},
+        safetyByVolume: {},
+        safetyScanIdByVolume: {},
+        checkingPathsByVolume: {},
+        focusedFileByVolume: {},
+        mixedSelectionNotice: null,
         contextMenu: null,
         confirmModalOpen: false,
         isOpeningConfirm: false,
@@ -377,6 +461,8 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
         lastReport: null,
         error: null,
         inspectSeq: 0,
+        safetySeq: 0,
+        inspectVisibleFilesSafety: async () => {},
       },
       true,
     );
@@ -3099,7 +3185,7 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
     ).toBeGreaterThanOrEqual(1);
   });
 
-  it("supports right-click Delete permanently… on single or multiple files in Storage Explorer, omits it when disallowed, warns on installed game files, keeps files untouched on Cancel, reports skipped files, and refreshes drive free space", async () => {
+  it("supports right-click Delete permanently… on verified ordinary user files in Storage Explorer, omits checkboxes and delete actions when protected, keeps files untouched on Cancel, reports skipped files, and refreshes drive free space", async () => {
     const user = userEvent.setup();
     let executeManualDeleteCalls = 0;
     let refreshedVolumeCount = 0;
@@ -3127,10 +3213,10 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
       volumeId: READY_DRIVE_C.volumeId,
       currentDirId: 10,
       parentDirId: 0,
-      currentPath: "C:\\SteamLibrary\\steamapps\\common\\SpaceOdyssey",
+      currentPath: "C:\\Users\\Alice\\Videos",
       breadcrumbs: [
         { dirId: 0, name: "C:\\" },
-        { dirId: 10, name: "SpaceOdyssey" },
+        { dirId: 10, name: "Videos" },
       ],
       dirTotalAllocatedBytes: 4 * 1024 * 1024 * 1024,
       dirTotalLogicalBytes: 4 * 1024 * 1024 * 1024,
@@ -3172,11 +3258,11 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
         },
         {
           key: "file:10:1",
-          name: "world_assets.pak",
+          name: "archive_bundle.zip",
           kind: "file",
           dirId: null,
           category: "archives",
-          extension: "pak",
+          extension: "zip",
           skipReason: null,
           allocatedBytes: 1024 * 1024 * 1024,
           logicalBytes: 1024 * 1024 * 1024,
@@ -3197,6 +3283,17 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
           filesCount: 1,
           foldersCount: 0,
           skippedCount: 0,
+          safetyHint: {
+            safetyClass: "protected",
+            reasonCode: "read_only_attribute",
+            badgeLabel: "Protected • Read-only",
+            detailHeadline: "This file can't be deleted in GRAVITY.",
+            detailReason: "File carries the Windows read-only attribute.",
+            uninstallGuidance: null,
+            installedGame: null,
+            launcherLabel: null,
+            isStructurallyProtected: true,
+          },
         },
       ],
       totalMeasuredItems: 3,
@@ -3239,8 +3336,54 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
       },
     });
 
-    // Wire manualDeleteStore actions to deterministic inspection & execution mocks
+    // Wire manualDeleteStore actions to deterministic live safety inspection & execution mocks
     useManualDeleteStore.setState({
+      inspectVisibleFilesSafety: async (volumeId, scanId, rawPaths) => {
+        const nextMap: Record<string, FileSafetyInspectionItem> = {
+          ...(useManualDeleteStore.getState().safetyByVolume[volumeId] ?? {}),
+        };
+        for (const p of rawPaths) {
+          const key = p.toLowerCase();
+          const isDenied = key.endsWith("protected_readonly.cfg");
+          nextMap[key] = {
+            requestedPath: p,
+            normalizedPathKey: key,
+            canonicalPath: p,
+            safetyClass: isDenied ? "protected" : "ordinary_eligible_user_file",
+            reasonCode: isDenied
+              ? "read_only_attribute"
+              : "approved_user_location",
+            canManualDelete: !isDenied,
+            canAutoCleanup: false,
+            canQuarantine: !isDenied,
+            badgeLabel: isDenied ? "Protected • Read-only" : "User file",
+            detailHeadline: isDenied
+              ? "This file can't be deleted in GRAVITY."
+              : "Eligible for manual deletion after confirmation.",
+            detailReason: isDenied
+              ? "Current Windows user does not have permission to delete this file."
+              : "Verified regular file in an approved personal folder.",
+            uninstallGuidance: null,
+            installedGame: null,
+            launcherLabel: null,
+            allocatedBytes: isDenied ? 4096 : 1024 * 1024 * 1024,
+            logicalBytes: isDenied ? 512 : 1024 * 1024 * 1024,
+            hardlinkCount: 1,
+            isInUse: false,
+            isReadonly: isDenied,
+          };
+        }
+        useManualDeleteStore.setState((prev) => ({
+          safetyScanIdByVolume: {
+            ...prev.safetyScanIdByVolume,
+            [volumeId]: scanId,
+          },
+          safetyByVolume: {
+            ...prev.safetyByVolume,
+            [volumeId]: nextMap,
+          },
+        }));
+      },
       openContextMenuForFile: async ({ x, y, volumeId, clickedFile }) => {
         const curMap =
           useManualDeleteStore.getState().selectedByVolume[volumeId] ?? {};
@@ -3248,14 +3391,6 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
         const targetFiles = curMap[key]
           ? Object.values(curMap)
           : [clickedFile];
-        if (!curMap[key]) {
-          useManualDeleteStore.setState((prev) => ({
-            selectedByVolume: {
-              ...prev.selectedByVolume,
-              [volumeId]: { [key]: clickedFile },
-            },
-          }));
-        }
 
         const targets = targetFiles.map((f, idx) => {
           const isDenied = f.name === "protected_readonly.cfg";
@@ -3263,33 +3398,44 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
             targetId: `mtarget-${idx + 1}`,
             name: f.name,
             path: f.path,
-            logicalBytes: f.estimatedBytes,
-            allocatedBytes: f.estimatedBytes,
+            logicalBytes: isDenied ? 0 : f.estimatedBytes,
+            allocatedBytes: isDenied ? 0 : f.estimatedBytes,
             canRemove: !isDenied,
+            safetyClass: isDenied
+              ? ("protected" as const)
+              : ("ordinary_eligible_user_file" as const),
+            reasonCode: isDenied
+              ? ("read_only_attribute" as const)
+              : ("approved_user_location" as const),
+            badgeLabel: isDenied ? "Protected • Read-only" : "User file",
+            uninstallGuidance: null,
             isCurrentlyInUse: false,
             hasMultipleHardlinks: false,
             blockReason: isDenied ? ("permission_denied" as const) : null,
             blockMessage: isDenied
               ? "Current Windows user does not have permission to delete this file."
               : null,
-            installedGame: isDenied ? null : "SpaceOdyssey",
+            installedGame: null,
           };
         });
-        const removable = targets.filter((t) => t.canRemove);
+        const eligibleTargets = targets.filter((t) => t.canRemove);
+        const excludedTargets = targets.filter((t) => !t.canRemove);
         const inspection = {
-          sessionId: "mdel-ui-sess-1",
+          sessionId: eligibleTargets.length > 0 ? "mdel-ui-sess-1" : "",
           volumeId,
           driveDisplayName: "System (C:)",
           mountPoint: "C:\\",
           targets,
-          removableCount: removable.length,
-          blockedCount: targets.length - removable.length,
-          totalEstimatedBytes: removable.reduce(
+          eligibleTargets,
+          excludedTargets,
+          removableCount: eligibleTargets.length,
+          blockedCount: excludedTargets.length,
+          totalEstimatedBytes: eligibleTargets.reduce(
             (sum, t) => sum + t.allocatedBytes,
             0,
           ),
-          hasInstalledGameFiles: removable.length > 0,
-          affectedGames: removable.length > 0 ? ["SpaceOdyssey"] : [],
+          hasInstalledGameFiles: false,
+          affectedGames: [],
         };
 
         useManualDeleteStore.setState({
@@ -3328,7 +3474,7 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
             {
               candidateId: "mtarget-1",
               name: "intro_cutscene.mp4",
-              path: "C:\\SteamLibrary\\steamapps\\common\\SpaceOdyssey\\intro_cutscene.mp4",
+              path: "C:\\Users\\Alice\\Videos\\intro_cutscene.mp4",
               deleted: true,
               logicalBytes: 3 * 1024 * 1024 * 1024,
               allocatedBytes: 3 * 1024 * 1024 * 1024,
@@ -3338,8 +3484,8 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
             },
             {
               candidateId: "mtarget-2",
-              name: "world_assets.pak",
-              path: "C:\\SteamLibrary\\steamapps\\common\\SpaceOdyssey\\world_assets.pak",
+              name: "archive_bundle.zip",
+              path: "C:\\Users\\Alice\\Videos\\archive_bundle.zip",
               deleted: false,
               logicalBytes: 0,
               allocatedBytes: 0,
@@ -3348,8 +3494,7 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
             },
           ],
         };
-        const deletedKey =
-          "c:\\steamlibrary\\steamapps\\common\\spaceodyssey\\intro_cutscene.mp4";
+        const deletedKey = "c:\\users\\alice\\videos\\intro_cutscene.mp4";
         useManualDeleteStore.setState({
           confirmModalOpen: false,
           activeInspection: null,
@@ -3369,7 +3514,12 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
     render(<App />);
     await user.click(screen.getByRole("button", { name: /^Files$/i }));
 
-    // 1. Right-click a permission-denied file -> context menu opens WITHOUT `Delete permanently…`
+    // 1. Protected row renders NO checkbox and right-click opens WITHOUT `Delete permanently…`
+    expect(
+      screen.queryByRole("checkbox", {
+        name: /Select protected_readonly\.cfg/i,
+      }),
+    ).not.toBeInTheDocument();
     const deniedRow = screen
       .getByText("protected_readonly.cfg")
       .closest("tr")!;
@@ -3383,22 +3533,22 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
       }),
     ).not.toBeInTheDocument();
     expect(deniedMenu).toHaveTextContent(
-      /Current Windows user does not have permission to delete this file/i,
+      /Current Windows user does not have permission to delete this file|Protected/i,
     );
     fireEvent.keyDown(window, { key: "Escape" });
 
-    // 2. Select 2 non-temp game files via checkboxes, then right-click one of them -> `Delete permanently…` appears
-    const cb1 = screen.getByRole("checkbox", {
+    // 2. Select 2 verified ordinary user files via checkboxes, then right-click one of them -> `Delete permanently…` appears
+    const cb1 = await screen.findByRole("checkbox", {
       name: /Select intro_cutscene\.mp4/i,
     });
-    const cb2 = screen.getByRole("checkbox", {
-      name: /Select world_assets\.pak/i,
+    const cb2 = await screen.findByRole("checkbox", {
+      name: /Select archive_bundle\.zip/i,
     });
     await user.click(cb1);
     await user.click(cb2);
 
-    const pakRow = screen.getByText("world_assets.pak").closest("tr")!;
-    fireEvent.contextMenu(pakRow, { clientX: 240, clientY: 260 });
+    const zipRow = screen.getByText("archive_bundle.zip").closest("tr")!;
+    fireEvent.contextMenu(zipRow, { clientX: 240, clientY: 260 });
     const allowedMenu = await screen.findByRole("menu", {
       name: /File actions/i,
     });
@@ -3408,7 +3558,7 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
     await user.click(deleteMenuItem);
 
     // 3. Single confirmation modal displays exact filenames, full paths, estimated space (4.00 GB),
-    //    focuses Cancel initially, irreversible warning, and installed-game warning ("may break the game")
+    //    focuses Cancel initially, and warns that permanent deletion cannot be undone
     const confirmDialog = screen.getByRole("dialog", {
       name: /Permanently delete 2 files\?/i,
     });
@@ -3418,17 +3568,13 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
     expect(confirmDialog).toHaveTextContent(
       /Permanent deletion cannot be undone/i,
     );
-    expect(
-      within(confirmDialog).getByTestId("installed-game-warning"),
-    ).toHaveTextContent(/removing them may break the game/i);
-    expect(confirmDialog).toHaveTextContent("SpaceOdyssey");
     expect(confirmDialog).toHaveTextContent("intro_cutscene.mp4");
     expect(confirmDialog).toHaveTextContent(
-      "C:\\SteamLibrary\\steamapps\\common\\SpaceOdyssey\\intro_cutscene.mp4",
+      "C:\\Users\\Alice\\Videos\\intro_cutscene.mp4",
     );
-    expect(confirmDialog).toHaveTextContent("world_assets.pak");
+    expect(confirmDialog).toHaveTextContent("archive_bundle.zip");
     expect(confirmDialog).toHaveTextContent(
-      "C:\\SteamLibrary\\steamapps\\common\\SpaceOdyssey\\world_assets.pak",
+      "C:\\Users\\Alice\\Videos\\archive_bundle.zip",
     );
     expect(confirmDialog).toHaveTextContent("4.00 GB");
 
@@ -3443,7 +3589,7 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
     expect(screen.getByText("intro_cutscene.mp4")).toBeInTheDocument();
 
     // 5. Re-open via right-click -> Confirm -> deletes allowed file, reports skipped locked file, and refreshes drive free space
-    fireEvent.contextMenu(pakRow, { clientX: 240, clientY: 260 });
+    fireEvent.contextMenu(zipRow, { clientX: 240, clientY: 260 });
     const menuAgain = await screen.findByRole("menu", {
       name: /File actions/i,
     });
@@ -3470,7 +3616,7 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
     );
     expect(reportBanner).toHaveTextContent("1 deleted · 1 skipped");
     expect(reportBanner).toHaveTextContent("Locked / In Use");
-    expect(reportBanner).toHaveTextContent("world_assets.pak");
+    expect(reportBanner).toHaveTextContent("archive_bundle.zip");
     expect(
       within(screen.getByRole("table", { name: /Folder contents/i })).queryByText(
         "intro_cutscene.mp4",
@@ -3558,29 +3704,77 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
       },
     });
     useExplorerStore.setState({
-      loadLargestFiles: async (volumeId, scanId) => {
+      loadLargestFiles: async (
+        volumeId,
+        scanId,
+        categoryFilter = null,
+        _limit = 50,
+        scope = "user_files",
+      ) => {
+        const userItem = {
+          key: "file:9:0",
+          name: "raw_master_4k.mov",
+          path: "D:\\VeryLongCreativeCapturesAnd4KProjectRendersArchive2026\\raw_master_4k.mov",
+          parentPath:
+            "D:\\VeryLongCreativeCapturesAnd4KProjectRendersArchive2026",
+          parentDirId: 9,
+          category: "videos" as const,
+          extension: "mov",
+          allocatedBytes: 26_843_545_600,
+          logicalBytes: 26_843_545_600,
+          safetyHint: {
+            safetyClass: "ordinary_eligible_user_file" as const,
+            reasonCode: "approved_user_location" as const,
+            badgeLabel: "User file",
+            detailHeadline: "Eligible for manual deletion after confirmation.",
+            detailReason: "Regular user file on data drive.",
+            uninstallGuidance: null,
+            installedGame: null,
+            launcherLabel: null,
+            isStructurallyProtected: false,
+          },
+        };
+        const protectedGameItem = {
+          key: "file:7:0",
+          name: "base_content.xpak",
+          path: "D:\\XboxGames\\Call of Duty\\base_content.xpak",
+          parentPath: "D:\\XboxGames\\Call of Duty",
+          parentDirId: 7,
+          category: "archives" as const,
+          extension: "xpak",
+          allocatedBytes: 42_949_672_960,
+          logicalBytes: 42_949_672_960,
+          safetyHint: {
+            safetyClass: "protected" as const,
+            reasonCode: "managed_game_installation" as const,
+            badgeLabel: "Protected • Uninstall through Xbox",
+            detailHeadline: "This file can't be deleted in GRAVITY.",
+            detailReason: "Installed Xbox game package.",
+            uninstallGuidance: "Uninstall Call of Duty through the Xbox app.",
+            installedGame: "Call of Duty",
+            launcherLabel: "Xbox",
+            isStructurallyProtected: true,
+          },
+        };
+        const items =
+          scope === "user_files"
+            ? [userItem]
+            : scope === "system_and_protected"
+              ? [protectedGameItem]
+              : [protectedGameItem, userItem];
         useExplorerStore.setState((prev) => ({
           largestFilesByVolume: {
             ...prev.largestFilesByVolume,
             [volumeId]: {
               scanId,
-              categoryFilter: null,
+              categoryFilter,
+              scope,
               totalFilesScanned: 1698,
+              userFilesMatched: 1,
+              protectedFilesMatched: 1,
               isLoading: false,
               error: null,
-              items: [
-                {
-                  key: "file:7:0",
-                  name: "base_content.xpak",
-                  path: "D:\\XboxGames\\Call of Duty\\base_content.xpak",
-                  parentPath: "D:\\XboxGames\\Call of Duty",
-                  parentDirId: 7,
-                  category: "archives",
-                  extension: "xpak",
-                  allocatedBytes: 42_949_672_960,
-                  logicalBytes: 42_949_672_960,
-                },
-              ],
+              items,
             },
           },
         }));
@@ -3621,9 +3815,18 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
     await user.click(screen.getByRole("button", { name: /^Orbit$/i }));
     expect(startScanCount).toBe(0);
 
-    // 4. Switch shelf to Largest files -> renders base_content.xpak
-    await user.click(screen.getByRole("tab", { name: /^Largest files$/i }));
+    // 4. Switch shelf to Large user files -> defaults to user files only; switching to All files shows protected game with lock badge
+    await user.click(screen.getByRole("tab", { name: /^Large user files$/i }));
+    expect(
+      await screen.findByText("raw_master_4k.mov"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("base_content.xpak")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^All files$/i }));
     expect(await screen.findByText("base_content.xpak")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Protected • Uninstall through Xbox/i),
+    ).toBeInTheDocument();
 
     // 5. Switch theme to Light in Settings -> updates data-theme="light" on root & <html>
     await user.click(screen.getByRole("button", { name: /^Settings$/i }));
@@ -3677,6 +3880,17 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
           filesCount: 1,
           foldersCount: 0,
           skippedCount: 0,
+          safetyHint: {
+            safetyClass: "protected",
+            reasonCode: "managed_game_installation",
+            badgeLabel: "Protected • Uninstall through Xbox",
+            detailHeadline: "This file can't be deleted in GRAVITY.",
+            detailReason: "Installed Xbox game package (Call of Duty).",
+            uninstallGuidance: "Uninstall Call of Duty through the Xbox app.",
+            installedGame: "Call of Duty",
+            launcherLabel: "Xbox",
+            isStructurallyProtected: true,
+          },
         },
       ],
       totalMeasuredItems: 1,
@@ -3721,22 +3935,31 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
 
     render(<App />);
 
-    // 1. In Files inside XboxGames\Call of Duty -> renders Xbox launcher banner, "Game file" subtitle, and sticky selection detail pane
+    // 1. In Files inside XboxGames\Call of Duty -> renders Xbox launcher banner, "Game file" subtitle, NO checkbox, and read-only detail pane
     await user.click(screen.getByRole("button", { name: /^Files$/i }));
     expect(
       screen.getByText("To uninstall Call of Duty, use the Xbox app."),
     ).toBeInTheDocument();
-    expect(screen.getByText("Game file")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Game file · Protected • Uninstall through Xbox/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", { name: /Select base_content\.xpak/i }),
+    ).not.toBeInTheDocument();
 
     await user.click(
-      screen.getByRole("checkbox", { name: /Select base_content\.xpak/i }),
+      within(screen.getByRole("table", { name: /Folder contents/i })).getByText(
+        "base_content.xpak",
+      ),
     );
     const detailAside = screen.getByLabelText("Folder and selection details");
-    expect(detailAside).toHaveTextContent("Free now");
-    expect(detailAside).toHaveTextContent("After deletion (estimated)");
     expect(detailAside).toHaveTextContent(
-      "Deleting game files may break Call of Duty.",
+      /This file can['’]t be deleted in GRAVITY\./i,
     );
+    expect(detailAside).toHaveTextContent(
+      /Uninstall Call of Duty through the Xbox app\./i,
+    );
+    expect(detailAside).not.toHaveTextContent("After deletion (estimated)");
 
     // 2. While a general scan is running, Cleanup's Scan drive for cleanup is disabled (scanner coordination)
     act(() => {
@@ -3775,5 +3998,1937 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
     expect(
       screen.getByRole("button", { name: /Open folder Users/i }),
     ).toBeInTheDocument();
+  });
+
+  it("v1.2.1 safety matrix: keeps synthetic pagefile.sys and System32 binaries visible in read-only accounting with zero deletion affordances across My drive, Files, context menus, and keyboard shortcuts", async () => {
+    const user = userEvent.setup();
+    let destructiveDeleteInvocations = 0;
+
+    const rootWithPagefileListing: ExplorerListingResponse = {
+      scanId: "scan-c-1",
+      volumeId: READY_DRIVE_C.volumeId,
+      currentDirId: 0,
+      parentDirId: null,
+      currentPath: "C:\\",
+      breadcrumbs: [{ dirId: 0, name: "C:\\" }],
+      dirTotalAllocatedBytes: 25_769_803_776, // 24 GB
+      dirTotalLogicalBytes: 25_769_803_776,
+      dirTotalFilesCount: 2,
+      dirTotalFoldersCount: 0,
+      dirTotalSkippedCount: 0,
+      filteredAllocatedBytes: 25_769_803_776,
+      filteredLogicalBytes: 25_769_803_776,
+      filteredFilesCount: 2,
+      categoryBreakdown: [
+        {
+          category: "system_and_logs",
+          allocatedBytes: 17_179_869_184,
+          logicalBytes: 17_179_869_184,
+          filesCount: 2,
+        },
+      ],
+      treemapTiles: [],
+      items: [
+        {
+          key: "file:0:0",
+          name: "pagefile.sys",
+          kind: "file",
+          dirId: null,
+          category: "system_and_logs",
+          extension: "sys",
+          skipReason: null,
+          allocatedBytes: 17_179_869_184, // 16.00 GB
+          logicalBytes: 17_179_869_184,
+          filesCount: 1,
+          foldersCount: 0,
+          skippedCount: 0,
+          safetyHint: {
+            safetyClass: "protected",
+            reasonCode: "paging_or_hibernation_file",
+            badgeLabel: "Protected • Windows needs this",
+            detailHeadline: "This file can't be deleted in GRAVITY.",
+            detailReason:
+              "Active Windows virtual-memory paging file required by the operating system.",
+            uninstallGuidance: null,
+            installedGame: null,
+            launcherLabel: null,
+            isStructurallyProtected: true,
+          },
+        },
+        {
+          key: "file:0:1",
+          name: "ntoskrnl.exe",
+          kind: "file",
+          dirId: null,
+          category: "apps_and_libraries",
+          extension: "exe",
+          skipReason: null,
+          allocatedBytes: 12_582_912,
+          logicalBytes: 12_582_912,
+          filesCount: 1,
+          foldersCount: 0,
+          skippedCount: 0,
+          safetyHint: {
+            safetyClass: "protected",
+            reasonCode: "windows_os_or_boot",
+            badgeLabel: "Protected • Windows needs this",
+            detailHeadline: "This file can't be deleted in GRAVITY.",
+            detailReason: "Protected Windows kernel and System32 binary.",
+            uninstallGuidance: null,
+            installedGame: null,
+            launcherLabel: null,
+            isStructurallyProtected: true,
+          },
+        },
+      ],
+      totalMeasuredItems: 2,
+      totalSkippedItems: 0,
+      offset: 0,
+      limit: 200,
+      revealedIndex: null,
+    };
+
+    useScanStore.setState({
+      usableSummariesByVolume: {
+        [READY_DRIVE_C.volumeId]: SAMPLE_SCAN_SUMMARY_C,
+      },
+    });
+    useExplorerStore.setState({
+      syncVolumeScan: async () => {},
+      openDirectoryAndReveal: async () => {},
+      viewsByVolume: {
+        [READY_DRIVE_C.volumeId]: {
+          scanId: "scan-c-1",
+          currentDirId: 0,
+          pendingRootEntryName: null,
+          categoryFilter: null,
+          sortField: "estimated_bytes",
+          sortDirection: "desc",
+          windowOffset: 0,
+          highlightedKey: "file:0:0",
+          revealRequest: null,
+          mapNotice: null,
+          listing: rootWithPagefileListing,
+          items: rootWithPagefileListing.items,
+          isLoading: false,
+          isLoadingMore: false,
+          isLoadingEarlier: false,
+          error: null,
+        },
+      },
+      loadLargestFiles: async (
+        volumeId,
+        scanId,
+        categoryFilter = null,
+        _limit = 50,
+        scope = "user_files",
+      ) => {
+        const protectedItems = [
+          {
+            key: "file:0:0",
+            name: "pagefile.sys",
+            path: "C:\\pagefile.sys",
+            parentPath: "C:\\",
+            parentDirId: 0,
+            category: "system_and_logs" as const,
+            extension: "sys",
+            allocatedBytes: 17_179_869_184,
+            logicalBytes: 17_179_869_184,
+            safetyHint: rootWithPagefileListing.items[0]!.safetyHint!,
+          },
+          {
+            key: "file:4:0",
+            name: "ntoskrnl.exe",
+            path: "C:\\Windows\\System32\\ntoskrnl.exe",
+            parentPath: "C:\\Windows\\System32",
+            parentDirId: 4,
+            category: "apps_and_libraries" as const,
+            extension: "exe",
+            allocatedBytes: 12_582_912,
+            logicalBytes: 12_582_912,
+            safetyHint: rootWithPagefileListing.items[1]!.safetyHint!,
+          },
+        ];
+        useExplorerStore.setState((prev) => ({
+          largestFilesByVolume: {
+            ...prev.largestFilesByVolume,
+            [volumeId]: {
+              scanId,
+              categoryFilter,
+              scope,
+              totalFilesScanned: 2,
+              userFilesMatched: 0,
+              protectedFilesMatched: 2,
+              isLoading: false,
+              error: null,
+              items: scope === "user_files" ? [] : protectedItems,
+            },
+          },
+        }));
+      },
+    });
+    useManualDeleteStore.setState({
+      executeConfirmedDelete: async () => {
+        destructiveDeleteInvocations += 1;
+        return null;
+      },
+      openContextMenuForFile: async ({ x, y, volumeId, clickedFile }) => {
+        useManualDeleteStore.setState({
+          contextMenu: {
+            x,
+            y,
+            volumeId,
+            targetFiles: [clickedFile],
+            isInspecting: false,
+            inspection: {
+              sessionId: "",
+              volumeId,
+              driveDisplayName: "System (C:)",
+              mountPoint: "C:\\",
+              targets: [
+                {
+                  targetId: "mtarget-prot-1",
+                  name: clickedFile.name,
+                  path: clickedFile.path,
+                  logicalBytes: 0,
+                  allocatedBytes: 0,
+                  canRemove: false,
+                  safetyClass: "protected",
+                  reasonCode: "paging_or_hibernation_file",
+                  badgeLabel: "Protected • Windows needs this",
+                  uninstallGuidance: null,
+                  isCurrentlyInUse: true,
+                  hasMultipleHardlinks: false,
+                  blockReason: "system_critical",
+                  blockMessage: "Protected • Windows needs this",
+                  installedGame: null,
+                },
+              ],
+              eligibleTargets: [],
+              excludedTargets: [],
+              removableCount: 0,
+              blockedCount: 1,
+              totalEstimatedBytes: 0,
+              hasInstalledGameFiles: false,
+              affectedGames: [],
+            },
+            error: null,
+          },
+        });
+      },
+    });
+
+    render(<App />);
+
+    // 1. My drive -> Large user files defaults to empty when only system/protected files exist
+    await user.click(screen.getByRole("tab", { name: /^Large user files$/i }));
+    expect(screen.queryByText("pagefile.sys")).not.toBeInTheDocument();
+
+    // 2. Switching to System & protected shows accurate 16 GB size and "Protected • Windows needs this"
+    await user.click(
+      screen.getByRole("button", { name: /^System & protected$/i }),
+    );
+    expect(await screen.findByText("pagefile.sys")).toBeInTheDocument();
+    expect(
+      screen.getAllByText(/Protected • Windows needs this/i).length,
+    ).toBeGreaterThan(0);
+
+    // 3. Clicking pagefile.sys navigates to Files in read-only detail mode (NEVER pre-selecting it!)
+    await user.click(screen.getByText("pagefile.sys"));
+    const detailAside = await screen.findByLabelText(
+      "Folder and selection details",
+    );
+    expect(detailAside).toHaveTextContent(
+      /This file can['’]t be deleted in GRAVITY\./i,
+    );
+    expect(detailAside).not.toHaveTextContent("After deletion (estimated)");
+    expect(
+      within(detailAside).queryByRole("button", {
+        name: /Delete permanently/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", { name: /Select pagefile\.sys/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", { name: /Select ntoskrnl\.exe/i }),
+    ).not.toBeInTheDocument();
+
+    // 4. Right-click & Delete keyboard shortcut cannot initiate deletion
+    const pageRow = screen
+      .getAllByText("pagefile.sys")
+      .map((el) => el.closest("tr"))
+      .find(Boolean)!;
+    fireEvent.contextMenu(pageRow, { clientX: 160, clientY: 180 });
+    const ctxMenu = await screen.findByRole("menu", { name: /File actions/i });
+    expect(
+      within(ctxMenu).queryByRole("menuitem", { name: /Delete permanently/i }),
+    ).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(
+      screen.queryByRole("dialog", { name: /Permanently delete/i }),
+    ).not.toBeInTheDocument();
+    expect(destructiveDeleteInvocations).toBe(0);
+  });
+
+  it("v1.2.1 safety matrix: enforces pre-inspection Checking state, renders mixed-selection pruning banner in confirmation modal, and invalidates selection on drive switch", async () => {
+    const user = userEvent.setup();
+    const inspectHolder: { resolve: (() => void) | null } = { resolve: null };
+
+    const DATA_DRIVE_D: VolumeInfo = {
+      ...READY_DRIVE_C,
+      volumeId: "vol:{d0000000-0000-0000-0000-000000000088}",
+      driveLetter: "D",
+      mountPoint: "D:\\",
+      label: "Archive",
+      displayName: "Archive (D:)",
+    };
+
+    const mixedListing: ExplorerListingResponse = {
+      scanId: "scan-c-1",
+      volumeId: READY_DRIVE_C.volumeId,
+      currentDirId: 21,
+      parentDirId: 0,
+      currentPath: "C:\\Users\\Alice\\Downloads",
+      breadcrumbs: [
+        { dirId: 0, name: "C:\\" },
+        { dirId: 21, name: "Downloads" },
+      ],
+      dirTotalAllocatedBytes: 2 * 1024 * 1024 * 1024,
+      dirTotalLogicalBytes: 2 * 1024 * 1024 * 1024,
+      dirTotalFilesCount: 2,
+      dirTotalFoldersCount: 0,
+      dirTotalSkippedCount: 0,
+      filteredAllocatedBytes: 2 * 1024 * 1024 * 1024,
+      filteredLogicalBytes: 2 * 1024 * 1024 * 1024,
+      filteredFilesCount: 2,
+      categoryBreakdown: [],
+      treemapTiles: [],
+      items: [
+        {
+          key: "file:21:0",
+          name: "family_archive.zip",
+          kind: "file",
+          dirId: null,
+          category: "archives",
+          extension: "zip",
+          skipReason: null,
+          allocatedBytes: 1024 * 1024 * 1024,
+          logicalBytes: 1024 * 1024 * 1024,
+          filesCount: 1,
+          foldersCount: 0,
+          skippedCount: 0,
+        },
+        {
+          key: "file:21:1",
+          name: "recently_locked.iso",
+          kind: "file",
+          dirId: null,
+          category: "archives",
+          extension: "iso",
+          skipReason: null,
+          allocatedBytes: 1024 * 1024 * 1024,
+          logicalBytes: 1024 * 1024 * 1024,
+          filesCount: 1,
+          foldersCount: 0,
+          skippedCount: 0,
+        },
+      ],
+      totalMeasuredItems: 2,
+      totalSkippedItems: 0,
+      offset: 0,
+      limit: 200,
+      revealedIndex: null,
+    };
+
+    useDriveStore.setState({
+      volumes: [READY_DRIVE_C, DATA_DRIVE_D],
+      selectedVolumeId: READY_DRIVE_C.volumeId,
+      selectedVolume: READY_DRIVE_C,
+      selectVolume: async (id: string) => {
+        const found =
+          [READY_DRIVE_C, DATA_DRIVE_D].find((v) => v.volumeId === id) ?? null;
+        useDriveStore.setState({ selectedVolumeId: id, selectedVolume: found });
+      },
+    });
+    useScanStore.setState({
+      usableSummariesByVolume: {
+        [READY_DRIVE_C.volumeId]: SAMPLE_SCAN_SUMMARY_C,
+      },
+    });
+    useExplorerStore.setState({
+      syncVolumeScan: async () => {},
+      viewsByVolume: {
+        [READY_DRIVE_C.volumeId]: {
+          scanId: "scan-c-1",
+          currentDirId: 21,
+          pendingRootEntryName: null,
+          categoryFilter: null,
+          sortField: "estimated_bytes",
+          sortDirection: "desc",
+          windowOffset: 0,
+          highlightedKey: null,
+          revealRequest: null,
+          mapNotice: null,
+          listing: mixedListing,
+          items: mixedListing.items,
+          isLoading: false,
+          isLoadingMore: false,
+          isLoadingEarlier: false,
+          error: null,
+        },
+      },
+    });
+
+    useManualDeleteStore.setState({
+      inspectVisibleFilesSafety: async (volumeId, scanId, rawPaths) => {
+        useManualDeleteStore.setState((prev) => ({
+          checkingPathsByVolume: {
+            ...prev.checkingPathsByVolume,
+            [volumeId]: Object.fromEntries(
+              rawPaths.map((p) => [p.toLowerCase(), true]),
+            ),
+          },
+        }));
+        await new Promise<void>((resolve) => {
+          inspectHolder.resolve = resolve;
+        });
+        const nextMap: Record<string, FileSafetyInspectionItem> = {};
+        for (const p of rawPaths) {
+          const k = p.toLowerCase();
+          nextMap[k] = {
+            requestedPath: p,
+            normalizedPathKey: k,
+            canonicalPath: p,
+            safetyClass: "ordinary_eligible_user_file",
+            reasonCode: "approved_user_location",
+            canManualDelete: true,
+            canAutoCleanup: false,
+            canQuarantine: true,
+            badgeLabel: "User file",
+            detailHeadline: "Eligible for manual deletion after confirmation.",
+            detailReason: "Verified regular file.",
+            uninstallGuidance: null,
+            installedGame: null,
+            launcherLabel: null,
+            allocatedBytes: 1024 * 1024 * 1024,
+            logicalBytes: 1024 * 1024 * 1024,
+            hardlinkCount: 1,
+            isInUse: false,
+            isReadonly: false,
+          };
+        }
+        useManualDeleteStore.setState((prev) => ({
+          checkingPathsByVolume: {
+            ...prev.checkingPathsByVolume,
+            [volumeId]: {},
+          },
+          safetyScanIdByVolume: {
+            ...prev.safetyScanIdByVolume,
+            [volumeId]: scanId,
+          },
+          safetyByVolume: {
+            ...prev.safetyByVolume,
+            [volumeId]: nextMap,
+          },
+        }));
+      },
+      openConfirmationForSelectedFiles: async (volumeId) => {
+        const excludedItem = {
+          targetId: "mtarget-ex-1",
+          name: "recently_locked.iso",
+          path: "C:\\Users\\Alice\\Downloads\\recently_locked.iso",
+          logicalBytes: 0,
+          allocatedBytes: 0,
+          canRemove: false,
+          safetyClass: "protected" as const,
+          reasonCode: "locked_or_in_use" as const,
+          badgeLabel: "Protected • In use",
+          uninstallGuidance: null,
+          isCurrentlyInUse: true,
+          hasMultipleHardlinks: false,
+          blockReason: "locked_or_in_use" as const,
+          blockMessage: "File is open in another process.",
+          installedGame: null,
+        };
+        const eligibleItem = {
+          targetId: "mtarget-ok-1",
+          name: "family_archive.zip",
+          path: "C:\\Users\\Alice\\Downloads\\family_archive.zip",
+          logicalBytes: 1024 * 1024 * 1024,
+          allocatedBytes: 1024 * 1024 * 1024,
+          canRemove: true,
+          safetyClass: "ordinary_eligible_user_file" as const,
+          reasonCode: "approved_user_location" as const,
+          badgeLabel: "User file",
+          uninstallGuidance: null,
+          isCurrentlyInUse: false,
+          hasMultipleHardlinks: false,
+          blockReason: null,
+          blockMessage: null,
+          installedGame: null,
+        };
+        useManualDeleteStore.setState((prev) => ({
+          selectedByVolume: {
+            ...prev.selectedByVolume,
+            [volumeId]: {
+              "c:\\users\\alice\\downloads\\family_archive.zip": {
+                path: eligibleItem.path,
+                name: eligibleItem.name,
+                estimatedBytes: eligibleItem.allocatedBytes,
+              },
+            },
+          },
+          mixedSelectionNotice:
+            "Removed 1 non-eligible item from selection: recently_locked.iso (Protected • In use). Confirm the remaining eligible file(s) below.",
+          confirmModalOpen: true,
+          activeInspection: {
+            sessionId: "sess-mixed-1",
+            volumeId,
+            driveDisplayName: "System (C:)",
+            mountPoint: "C:\\",
+            targets: [eligibleItem, excludedItem],
+            eligibleTargets: [eligibleItem],
+            excludedTargets: [excludedItem],
+            removableCount: 1,
+            blockedCount: 1,
+            totalEstimatedBytes: 1024 * 1024 * 1024, // 1.00 GB only!
+            hasInstalledGameFiles: false,
+            affectedGames: [],
+          },
+        }));
+      },
+    });
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /^Files$/i }));
+
+    // 1. Before live inspection resolves, NO checkboxes exist!
+    expect(
+      screen.queryByRole("checkbox", { name: /Select family_archive\.zip/i }),
+    ).not.toBeInTheDocument();
+
+    // 2. Resolve live inspection -> checkboxes become available
+    await act(async () => {
+      inspectHolder.resolve?.();
+    });
+    const cb1 = await screen.findByRole("checkbox", {
+      name: /Select family_archive\.zip/i,
+    });
+    const cb2 = await screen.findByRole("checkbox", {
+      name: /Select recently_locked\.iso/i,
+    });
+    await user.click(cb1);
+    await user.click(cb2);
+
+    // 3. Click Delete permanently… -> blocked item is pruned, banner explains why, Cancel is focused, only 1.00 GB counted
+    const detailAside = screen.getByLabelText("Folder and selection details");
+    await user.click(
+      within(detailAside).getByRole("button", {
+        name: /Delete permanently…/i,
+      }),
+    );
+
+    const dialog = screen.getByRole("dialog", {
+      name: /Permanently delete 1 file\?/i,
+    });
+    expect(
+      within(dialog).getByRole("button", { name: /^Cancel$/i }),
+    ).toHaveFocus();
+    const prunedBanner = within(dialog).getByTestId(
+      "mixed-selection-pruned-banner",
+    );
+    expect(prunedBanner).toHaveTextContent("recently_locked.iso");
+    expect(prunedBanner).toHaveTextContent("Protected • In use");
+    expect(dialog).toHaveTextContent("1.00 GB");
+    await user.click(within(dialog).getByRole("button", { name: /^Cancel$/i }));
+
+    // 4. Switching drives invalidates selection and safety cache for the volume
+    await user.click(
+      screen.getByRole("button", { name: /Select drive, current drive/i }),
+    );
+    await user.click(screen.getByRole("option", { name: /Archive \(D:\)/i }));
+    expect(
+      Object.keys(
+        useManualDeleteStore.getState().selectedByVolume[
+          READY_DRIVE_C.volumeId
+        ] ?? {},
+      ),
+    ).toEqual([]);
+  });
+
+  it("v1.2.1 follow-up: System & protected clears prior selection, drops late inspection responses, hides temporary candidates, and shows zero destructive controls", async () => {
+    const user = userEvent.setup();
+    const lateHolder: { resolve: (() => void) | null } = { resolve: null };
+    let destructiveDeleteCalls = 0;
+
+    const userFileItem = {
+      key: "file:10:0",
+      name: "approved_capture.mp4",
+      path: "C:\\Users\\Alice\\Videos\\approved_capture.mp4",
+      parentPath: "C:\\Users\\Alice\\Videos",
+      parentDirId: 10,
+      category: "videos" as const,
+      extension: "mp4",
+      allocatedBytes: 2 * 1024 * 1024 * 1024,
+      logicalBytes: 2 * 1024 * 1024 * 1024,
+      safetyHint: {
+        group: "personal_candidate" as const,
+        safetyClass: "unknown_or_unverified" as const,
+        reasonCode: "approved_user_location" as const,
+        isStructurallyProtected: false,
+        badgeLabel: "Check required",
+        detailHeadline: "Checking live file safety…",
+        detailReason: "Live verification required.",
+        uninstallGuidance: null,
+        installedGame: null,
+        launcherLabel: null,
+      },
+    };
+
+    const unverifiedFileItem = {
+      key: "file:11:0",
+      name: "unverified_scratch.bin",
+      path: "C:\\UnverifiedScratch\\unverified_scratch.bin",
+      parentPath: "C:\\UnverifiedScratch",
+      parentDirId: 11,
+      category: "other" as const,
+      extension: "bin",
+      allocatedBytes: 1024 * 1024 * 1024,
+      logicalBytes: 1024 * 1024 * 1024,
+      safetyHint: {
+        group: "check_required" as const,
+        safetyClass: "unknown_or_unverified" as const,
+        reasonCode: "unverified_personal_location" as const,
+        isStructurallyProtected: false,
+        badgeLabel: "Check required • Unverified folder",
+        detailHeadline: "This file can't be deleted in GRAVITY.",
+        detailReason: "Folder has not been verified as a personal location.",
+        uninstallGuidance: null,
+        installedGame: null,
+        launcherLabel: null,
+      },
+    };
+
+    const tempCandidateItem = {
+      key: "file:12:0",
+      name: "MSI8F42.tmp",
+      path: "C:\\Users\\Alice\\AppData\\Local\\Temp\\MSI8F42.tmp",
+      parentPath: "C:\\Users\\Alice\\AppData\\Local\\Temp",
+      parentDirId: 12,
+      category: "other" as const,
+      extension: "tmp",
+      allocatedBytes: 256 * 1024 * 1024,
+      logicalBytes: 256 * 1024 * 1024,
+      safetyHint: {
+        group: "temporary_candidate" as const,
+        safetyClass: "unknown_or_unverified" as const,
+        reasonCode: "documented_temp_rule" as const,
+        isStructurallyProtected: false,
+        badgeLabel: "Temporary file • Review in Cleanup",
+        detailHeadline: "Review temporary files after live check.",
+        detailReason: "Documented temporary candidate.",
+        uninstallGuidance: null,
+        installedGame: null,
+        launcherLabel: null,
+      },
+    };
+
+    const protectedPagefile = {
+      key: "file:0:0",
+      name: "pagefile.sys",
+      path: "C:\\pagefile.sys",
+      parentPath: "C:\\",
+      parentDirId: 0,
+      category: "system_and_logs" as const,
+      extension: "sys",
+      allocatedBytes: 16 * 1024 * 1024 * 1024,
+      logicalBytes: 16 * 1024 * 1024 * 1024,
+      safetyHint: {
+        group: "protected" as const,
+        safetyClass: "protected" as const,
+        reasonCode: "paging_or_hibernation_file" as const,
+        isStructurallyProtected: true,
+        badgeLabel: "Protected • Windows needs this",
+        detailHeadline: "This file can't be deleted in GRAVITY.",
+        detailReason: "Windows paging file.",
+        uninstallGuidance: null,
+        installedGame: null,
+        launcherLabel: null,
+      },
+    };
+
+    const emptyRootListing: ExplorerListingResponse = {
+      scanId: SAMPLE_SCAN_SUMMARY_C.scanId,
+      volumeId: READY_DRIVE_C.volumeId,
+      currentDirId: 0,
+      parentDirId: null,
+      currentPath: "C:\\",
+      breadcrumbs: [{ dirId: 0, name: "C:\\" }],
+      dirTotalAllocatedBytes: 18 * 1024 * 1024 * 1024,
+      dirTotalLogicalBytes: 18 * 1024 * 1024 * 1024,
+      dirTotalFilesCount: 4,
+      dirTotalFoldersCount: 3,
+      dirTotalSkippedCount: 0,
+      filteredAllocatedBytes: 18 * 1024 * 1024 * 1024,
+      filteredLogicalBytes: 18 * 1024 * 1024 * 1024,
+      filteredFilesCount: 4,
+      categoryBreakdown: [],
+      treemapTiles: [],
+      items: [],
+      totalMeasuredItems: 0,
+      totalSkippedItems: 0,
+      offset: 0,
+      limit: 200,
+      revealedIndex: null,
+    };
+
+    useDriveStore.setState({
+      volumes: [READY_DRIVE_C],
+      selectedVolumeId: READY_DRIVE_C.volumeId,
+      selectedVolume: READY_DRIVE_C,
+      isInitialLoading: false,
+    });
+    useScanStore.setState({
+      usableSummariesByVolume: {
+        [READY_DRIVE_C.volumeId]: {
+          ...SAMPLE_SCAN_SUMMARY_C,
+          hasNestedTree: true,
+        },
+      },
+    });
+    useExplorerStore.setState({
+      syncVolumeScan: async () => {},
+      browseModeByVolume: { [READY_DRIVE_C.volumeId]: "largest_files" },
+      viewsByVolume: {
+        [READY_DRIVE_C.volumeId]: {
+          scanId: SAMPLE_SCAN_SUMMARY_C.scanId,
+          currentDirId: 0,
+          pendingRootEntryName: null,
+          categoryFilter: null,
+          sortField: "estimated_bytes",
+          sortDirection: "desc",
+          windowOffset: 0,
+          highlightedKey: null,
+          revealRequest: null,
+          mapNotice: null,
+          listing: emptyRootListing,
+          items: [],
+          isLoading: false,
+          isLoadingMore: false,
+          isLoadingEarlier: false,
+          error: null,
+        },
+      },
+      largestFilesByVolume: {
+        [READY_DRIVE_C.volumeId]: {
+          scanId: SAMPLE_SCAN_SUMMARY_C.scanId,
+          scope: "user_files",
+          categoryFilter: null,
+          items: [userFileItem],
+          totalFilesScanned: 4,
+          userFilesMatched: 1,
+          protectedFilesMatched: 1,
+          tempFilesMatched: 1,
+          unverifiedFilesMatched: 1,
+          isLoading: false,
+          error: null,
+        },
+      },
+      loadLargestFiles: async (
+        volumeId,
+        scanId,
+        categoryFilter = null,
+        _limit = 200,
+        scope = "user_files",
+      ) => {
+        const itemsForScope =
+          scope === "user_files"
+            ? [userFileItem]
+            : scope === "system_and_protected"
+              ? [protectedPagefile]
+              : [
+                  protectedPagefile,
+                  userFileItem,
+                  unverifiedFileItem,
+                  tempCandidateItem,
+                ];
+        useExplorerStore.setState((prev) => ({
+          largestFilesByVolume: {
+            ...prev.largestFilesByVolume,
+            [volumeId]: {
+              scanId,
+              scope,
+              categoryFilter,
+              items: itemsForScope,
+              totalFilesScanned: 4,
+              userFilesMatched: 1,
+              protectedFilesMatched: 1,
+              tempFilesMatched: 1,
+              unverifiedFilesMatched: 1,
+              isLoading: false,
+              error: null,
+            },
+          },
+        }));
+      },
+    });
+
+    useManualDeleteStore.setState({
+      executeConfirmedDelete: async () => {
+        destructiveDeleteCalls += 1;
+        return null;
+      },
+      inspectVisibleFilesSafety: async (volumeId, scanId, rawPaths) => {
+        const expectedSafetySeq = useManualDeleteStore.getState().safetySeq;
+        const k = userFileItem.path.toLowerCase();
+        useManualDeleteStore.setState((st) => ({
+          safetyScanIdByVolume: {
+            ...st.safetyScanIdByVolume,
+            [volumeId]: scanId,
+          },
+          checkingPathsByVolume: {
+            ...st.checkingPathsByVolume,
+            [volumeId]: { [k]: true },
+          },
+        }));
+        await new Promise<void>((resolve) => {
+          lateHolder.resolve = resolve;
+        });
+        if (
+          useManualDeleteStore.getState().safetySeq !== expectedSafetySeq ||
+          useManualDeleteStore.getState().readOnlyProtectedByVolume[volumeId]
+        ) {
+          return;
+        }
+        if (rawPaths.includes(userFileItem.path)) {
+          useManualDeleteStore.setState((st) => ({
+            checkingPathsByVolume: {
+              ...st.checkingPathsByVolume,
+              [volumeId]: {},
+            },
+            safetyByVolume: {
+              ...st.safetyByVolume,
+              [volumeId]: {
+                ...(st.safetyByVolume[volumeId] ?? {}),
+                [k]: {
+                  requestedPath: userFileItem.path,
+                  normalizedPathKey: k,
+                  canonicalPath: userFileItem.path,
+                  safetyClass: "ordinary_eligible_user_file",
+                  reasonCode: "approved_user_location",
+                  canManualDelete: true,
+                  canAutoCleanup: false,
+                  canQuarantine: false,
+                  badgeLabel: "User file",
+                  detailHeadline: "Ordinary user file — manual selection only.",
+                  detailReason: "Verified personal folder.",
+                  uninstallGuidance: null,
+                  installedGame: null,
+                  launcherLabel: null,
+                  allocatedBytes: userFileItem.allocatedBytes,
+                  logicalBytes: userFileItem.logicalBytes,
+                  hardlinkCount: 1,
+                  isInUse: false,
+                  isReadonly: false,
+                },
+              },
+            },
+          }));
+        }
+      },
+    });
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /^Files$/i }));
+
+    // 1. Before live inspection resolves, row shows "Checking…" (NEVER "User file") and 0 checkboxes
+    expect(await screen.findByText("approved_capture.mp4")).toBeInTheDocument();
+    expect(screen.getAllByText(/Checking…/i).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/^User file$/i)).not.toBeInTheDocument();
+    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
+
+    // Resolve live approval -> now "User file" badge and checkbox appear, and user selects it
+    lateHolder.resolve?.();
+    const userCheckbox = await screen.findByRole("checkbox", {
+      name: /Select approved_capture\.mp4/i,
+    });
+    expect(screen.getAllByText(/^User file$/i).length).toBeGreaterThan(0);
+    await user.click(userCheckbox);
+    expect(
+      Object.keys(
+        useManualDeleteStore.getState().selectedByVolume[
+          READY_DRIVE_C.volumeId
+        ] ?? {},
+      ).length,
+    ).toBe(1);
+
+    // 2. Switch to `All files` (starts another live inspection) and immediately switch to `System & protected`
+    //    with an existing selection and an outstanding request!
+    await user.click(screen.getByRole("button", { name: /^All files$/i }));
+    await user.click(
+      screen.getByRole("button", { name: /^System & protected$/i }),
+    );
+    // Resolve the outstanding request AFTER entering `System & protected`
+    lateHolder.resolve?.();
+
+    expect(await screen.findByText("pagefile.sys")).toBeInTheDocument();
+    // Temporary candidates MUST NOT appear in `System & protected`
+    expect(screen.queryByText("MSI8F42.tmp")).not.toBeInTheDocument();
+    // Prior selection MUST be cleared and read-only lock active
+    expect(
+      Object.keys(
+        useManualDeleteStore.getState().selectedByVolume[
+          READY_DRIVE_C.volumeId
+        ] ?? {},
+      ),
+    ).toEqual([]);
+    expect(
+      useManualDeleteStore.getState().readOnlyProtectedByVolume[
+        READY_DRIVE_C.volumeId
+      ],
+    ).toBe(true);
+
+    // Zero checkboxes, zero "Select eligible user files", zero "Delete permanently" buttons!
+    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
+    expect(
+      screen.queryByRole("button", { name: /Select eligible user files/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Delete permanently/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByTestId("readonly-protected-view-summary"),
+    ).toBeInTheDocument();
+
+    // Right-click, Space, and Delete key in `System & protected` open NO menus or confirmation dialogs!
+    const protectedRow = screen.getByText("pagefile.sys");
+    fireEvent.contextMenu(protectedRow, { clientX: 120, clientY: 140 });
+    expect(
+      screen.queryByRole("menu", { name: /File actions/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(protectedRow);
+    const detailAside = screen.getByLabelText("Folder and selection details");
+    expect(detailAside).toHaveTextContent(
+      /This file can['’]t be deleted in GRAVITY\./i,
+    );
+    expect(
+      within(detailAside).queryByRole("button", {
+        name: /Select file for removal/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.keyDown(protectedRow, { key: " " });
+    fireEvent.keyDown(protectedRow, { key: "Delete" });
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(
+      screen.queryByRole("dialog", { name: /Permanently delete/i }),
+    ).not.toBeInTheDocument();
+    expect(destructiveDeleteCalls).toBe(0);
+  });
+
+  it("v1.2.1-rc3: connects both Cleanup modals, Escape, selection edits, scope changes, and drive switches to real backend confirmation revocation while preserving cached previews and allowing fresh confirmation", async () => {
+    const user = userEvent.setup();
+    const READY_DRIVE_D: VolumeInfo = {
+      ...READY_DRIVE_C,
+      volumeId: "vol:{d0000000-0000-0000-0000-000000000099}",
+      driveLetter: "D",
+      mountPoint: "D:\\",
+      label: "Data",
+      displayName: "Data (D:)",
+    };
+
+    useDriveStore.setState({
+      volumes: [READY_DRIVE_C, READY_DRIVE_D],
+      selectedVolumeId: READY_DRIVE_C.volumeId,
+      selectedVolume: READY_DRIVE_C,
+      selectVolume: async (id: string) => {
+        const found =
+          [READY_DRIVE_C, READY_DRIVE_D].find((v) => v.volumeId === id) ?? null;
+        useDriveStore.setState({
+          selectedVolumeId: id,
+          selectedVolume: found,
+        });
+      },
+      refreshActiveVolume: async () => {},
+    });
+
+    // Restore REAL store actions (not test stubs) so actual `<App />` + `CleanupPage` + `useCleanupStore`
+    // wiring drives `prepareCleanupConfirmation`, `revokeCleanupConfirmations`, and `revokeCleanupPreviewSession`.
+    useCleanupStore.setState(INITIAL_CLEANUP_STORE_STATE, true);
+
+    let confCounter = 1;
+    let previewCounter = 1;
+    let moveCalls = 0;
+    let deleteCalls = 0;
+    let scopeEnabled = true;
+    let holdNextPrepare = false;
+    let resolveHeldPrepare:
+      | ((res: {
+          confirmationId: string;
+          previewId: string;
+          volumeId: string;
+          operation: "quarantine_move" | "permanent_delete";
+          approvedCandidateIds: readonly string[];
+          totalAllocatedBytes: number;
+          expiresInSecs: number;
+        }) => void)
+      | null = null;
+
+    const backendConfirmations = new Map<
+      string,
+      {
+        previewId: string;
+        volumeId: string;
+        operation: "quarantine_move" | "permanent_delete";
+        candidateIds: readonly string[];
+      }
+    >();
+    const revokeCalls: Array<{
+      confirmationId?: string | null;
+      previewId?: string | null;
+      volumeId?: string | null;
+    }> = [];
+    const revokePreviewCalls: Array<{
+      previewId?: string | null;
+      volumeId?: string | null;
+    }> = [];
+
+    const buildOverview = (volumeId?: string | null) => ({
+      selectedVolumeId: volumeId ?? READY_DRIVE_C.volumeId,
+      suggestedUserTempPath: "C:\\Users\\Test\\AppData\\Local\\Temp",
+      staleBuildDays: 14,
+      quarantineVault: {
+        rootPath:
+          "C:\\Users\\Test\\AppData\\Local\\com.gravity.storagedetective\\quarantine",
+        isCustom: false,
+        volumeId: READY_DRIVE_C.volumeId,
+        mountPoint: "C:\\",
+        freeBytes: 57_020_395_520,
+        activeItemsCount: 0,
+        activeQuarantinedBytes: 0,
+      },
+      scopes: [
+        {
+          scopeId: "scope-rc3-1",
+          volumeId: READY_DRIVE_C.volumeId,
+          rootPath: "C:\\Projects\\rc3-demo",
+          label: "rc3-demo",
+          enabled: scopeEnabled,
+          isAvailable: true,
+          addedAt: "2026-12-15T10:00:00.000Z",
+          lastPreviewedAt: null,
+        },
+      ],
+      quarantineItems: [],
+      latestBatch: null,
+      latestDeleteReport: null,
+      startupRecoveryNotice: null,
+      runway: null,
+    });
+
+    setCleanupServiceForTests({
+      getCleanupOverview: async (vid) => buildOverview(vid),
+      getVolumeRunway: async () => {
+        throw new Error("no runway");
+      },
+      pickCleanupFolder: async () => null,
+      addCleanupScope: async (_p, vid) => buildOverview(vid),
+      setCleanupScopeEnabled: async (_sid, enabled, vid) => {
+        scopeEnabled = enabled;
+        return buildOverview(vid);
+      },
+      removeCleanupScope: async (_sid, vid) => buildOverview(vid),
+      setCleanupQuarantineLocation: async (_p, vid) => buildOverview(vid),
+      setCleanupStaleBuildDays: async (_d, vid) => buildOverview(vid),
+      previewCleanupCandidates: async () => {
+        throw new Error("unused");
+      },
+      scanDriveCleanupCandidates: async (volumeId) => {
+        const pid = `rc3-dscan-${previewCounter++}`;
+        return {
+          previewId: pid,
+          generatedAt: "2026-12-15T12:00:00.000Z",
+          mode: "drive_scan",
+          outcome: "completed",
+          targetVolumeId: volumeId,
+          targetMountPoint: volumeId === READY_DRIVE_C.volumeId ? "C:\\" : "D:\\",
+          volumeFreeBytesAtScan: 57_020_395_520,
+          coverageExplanation: "Checked known temp locations.",
+          staleBuildDays: 14,
+          tempStaleHours: 24,
+          scannedScopesCount: 1,
+          candidates: [
+            {
+              candidateId: "rc3-ui-cand-1",
+              volumeId,
+              scopeId: "drive-scan:c",
+              scopeLabel: "Windows User Temp",
+              path: "C:\\Users\\Test\\AppData\\Local\\Temp\\MSI9f1a.tmp",
+              name: "MSI9f1a.tmp",
+              entryKind: "file",
+              category: "temporary_file",
+              safetyLevel: "safe_temp",
+              ruleId: "windows_installer_temp",
+              reason:
+                "Windows Installer temp file (MSI*.tmp) in Windows User Temp · last modified 7 days ago",
+              logicalBytes: 24 * 1024 * 1024,
+              allocatedBytes: 24 * 1024 * 1024,
+              filesCount: 1,
+              lastModifiedAt: "2026-12-08T12:00:00.000Z",
+              ageSecs: 7 * 86_400,
+              hasSharedHardlinks: false,
+              canPermanentDelete: true,
+            },
+          ],
+          totalAllocatedBytes: 24 * 1024 * 1024,
+          totalLogicalBytes: 24 * 1024 * 1024,
+          skippedReparseCount: 0,
+          skippedAccessDeniedCount: 0,
+          skippedInUseOrCloudCount: 0,
+          skippedHardlinkCount: 0,
+          skippedProtectedCount: 0,
+          skippedSamples: [],
+          wasCancelled: false,
+        };
+      },
+      cancelCleanupOperation: async () => true,
+      prepareCleanupConfirmation: (previewId, operation, candidateIds) => {
+        if (holdNextPrepare) {
+          holdNextPrepare = false;
+          return new Promise((resolve) => {
+            resolveHeldPrepare = (summary) => {
+              if (summary.confirmationId) {
+                backendConfirmations.set(summary.confirmationId, {
+                  previewId: summary.previewId,
+                  volumeId: summary.volumeId,
+                  operation: summary.operation,
+                  candidateIds: summary.approvedCandidateIds,
+                });
+              }
+              resolve(summary);
+            };
+          });
+        }
+        const cid = `cconf-ui-${confCounter++}`;
+        backendConfirmations.set(cid, {
+          previewId,
+          volumeId: READY_DRIVE_C.volumeId,
+          operation,
+          candidateIds: [...candidateIds],
+        });
+        return Promise.resolve({
+          confirmationId: cid,
+          previewId,
+          volumeId: READY_DRIVE_C.volumeId,
+          operation,
+          approvedCandidateIds: [...candidateIds],
+          totalAllocatedBytes: 24 * 1024 * 1024,
+          expiresInSecs: 300,
+        });
+      },
+      revokeCleanupConfirmations: async (params) => {
+        revokeCalls.push(params ?? {});
+        if (params?.confirmationId) {
+          return backendConfirmations.delete(params.confirmationId) ? 1 : 0;
+        }
+        let removed = 0;
+        for (const [k, v] of [...backendConfirmations.entries()]) {
+          if (params?.previewId && v.previewId === params.previewId) {
+            backendConfirmations.delete(k);
+            removed += 1;
+          } else if (
+            !params?.previewId &&
+            (!params?.volumeId || v.volumeId === params.volumeId)
+          ) {
+            backendConfirmations.delete(k);
+            removed += 1;
+          }
+        }
+        return removed;
+      },
+      revokeCleanupPreviewSession: async (params) => {
+        revokePreviewCalls.push(params ?? {});
+        backendConfirmations.clear();
+        return true;
+      },
+      executeCleanupMove: async (confirmationId) => {
+        const entry = backendConfirmations.get(confirmationId);
+        if (!entry || entry.operation !== "quarantine_move") {
+          throw new Error("Stale or revoked Quarantine confirmation!");
+        }
+        backendConfirmations.delete(confirmationId);
+        moveCalls += 1;
+        throw new Error("Unexpected move execution in cancel flow");
+      },
+      executeCleanupDelete: async (confirmationId, _previewId, candidateIds) => {
+        const entry = backendConfirmations.get(confirmationId);
+        if (!entry || entry.operation !== "permanent_delete") {
+          throw new Error("Stale or revoked PermanentDelete confirmation!");
+        }
+        backendConfirmations.delete(confirmationId);
+        deleteCalls += 1;
+        return {
+          deletionId: "del-rc3-1",
+          volumeId: READY_DRIVE_C.volumeId,
+          driveDisplayName: "System (C:)",
+          mountPoint: "C:\\",
+          startedAt: "2026-12-15T12:05:00.000Z",
+          finishedAt: "2026-12-15T12:05:01.000Z",
+          status: "completed",
+          requestedFilesCount: candidateIds.length,
+          deletedFilesCount: candidateIds.length,
+          skippedFilesCount: 0,
+          deletedLogicalBytes: 24 * 1024 * 1024,
+          deletedAllocatedBytes: 24 * 1024 * 1024,
+          volumeFreeBytesBefore: 57_020_395_520,
+          volumeFreeBytesAfter: 57_045_561_344,
+          volumeFreeDeltaBytes: 24 * 1024 * 1024,
+          freeSpaceExplanation:
+            "Permanently deleted 1 verified regular file(s) with an estimated on-disk size of 24.00 MB.",
+          itemOutcomes: [
+            {
+              candidateId: "rc3-ui-cand-1",
+              name: "MSI9f1a.tmp",
+              path: "C:\\Users\\Test\\AppData\\Local\\Temp\\MSI9f1a.tmp",
+              deleted: true,
+              logicalBytes: 24 * 1024 * 1024,
+              allocatedBytes: 24 * 1024 * 1024,
+              skipReason: null,
+              message:
+                "Permanently deleted via verified exclusive file handle.",
+            },
+          ],
+        };
+      },
+      restoreQuarantineItem: async () => {
+        throw new Error("unused");
+      },
+      inspectManualDeleteTargets: async () => {
+        throw new Error("unused");
+      },
+      executeManualDelete: async () => {
+        throw new Error("unused");
+      },
+    });
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /^Cleanup$/i }));
+    await user.click(
+      await screen.findByRole("button", { name: /Find temporary files/i }),
+    );
+
+    const candCheckbox = await screen.findByRole("checkbox", {
+      name: /Select MSI9f1a\.tmp/i,
+    });
+    expect(candCheckbox).not.toBeChecked();
+    await user.click(candCheckbox);
+
+    // 1. Quarantine modal (`CleanupApprovalModal`): Cancel button AND Escape both revoke backend authorization!
+    await user.click(
+      screen.getByRole("button", { name: /Move Selected to Quarantine/i }),
+    );
+    const quarDialog1 = await screen.findByRole("dialog", {
+      name: /Confirm Reversible Quarantine Move/i,
+    });
+    expect(backendConfirmations.has("cconf-ui-1")).toBe(true);
+    await user.click(
+      within(quarDialog1).getByRole("button", { name: /^Cancel$/i }),
+    );
+    expect(
+      screen.queryByRole("dialog", {
+        name: /Confirm Reversible Quarantine Move/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(backendConfirmations.size).toBe(0);
+
+    await user.click(
+      screen.getByRole("button", { name: /Move Selected to Quarantine/i }),
+    );
+    await screen.findByRole("dialog", {
+      name: /Confirm Reversible Quarantine Move/i,
+    });
+    expect(backendConfirmations.has("cconf-ui-2")).toBe(true);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.queryByRole("dialog", {
+        name: /Confirm Reversible Quarantine Move/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(backendConfirmations.size).toBe(0);
+    expect(moveCalls).toBe(0);
+
+    // 2. Permanent Delete modal (`PermanentDeleteModal`): Cancel button AND Escape both revoke backend authorization!
+    await user.click(
+      screen.getByRole("button", {
+        name: /Permanently delete selected files/i,
+      }),
+    );
+    const delDialog1 = await screen.findByRole("dialog", {
+      name: /Permanently delete 1 file\?/i,
+    });
+    expect(backendConfirmations.has("cconf-ui-3")).toBe(true);
+    await user.click(
+      within(delDialog1).getByRole("button", { name: /^Cancel$/i }),
+    );
+    expect(backendConfirmations.size).toBe(0);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: /Permanently delete selected files/i,
+      }),
+    );
+    await screen.findByRole("dialog", {
+      name: /Permanently delete 1 file\?/i,
+    });
+    expect(backendConfirmations.has("cconf-ui-4")).toBe(true);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.queryByRole("dialog", {
+        name: /Permanently delete 1 file\?/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(backendConfirmations.size).toBe(0);
+    expect(deleteCalls).toBe(0);
+
+    // 3. Late `prepareCleanupConfirmation` response arriving AFTER Escape cancellation is revoked immediately!
+    holdNextPrepare = true;
+    await user.click(
+      screen.getByRole("button", {
+        name: /Permanently delete selected files/i,
+      }),
+    );
+    expect(
+      await screen.findByRole("dialog", {
+        name: /Permanently delete 1 file\?/i,
+      }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await act(async () => {
+      resolveHeldPrepare?.({
+        confirmationId: "cconf-ui-late",
+        previewId: "rc3-dscan-1",
+        volumeId: READY_DRIVE_C.volumeId,
+        operation: "permanent_delete",
+        approvedCandidateIds: ["rc3-ui-cand-1"],
+        totalAllocatedBytes: 24 * 1024 * 1024,
+        expiresInSecs: 300,
+      });
+    });
+    expect(backendConfirmations.has("cconf-ui-late")).toBe(false);
+    expect(
+      revokeCalls.some((c) => c.confirmationId === "cconf-ui-late"),
+    ).toBe(true);
+
+    // 4. Drive switch revokes C: confirmations while keeping C:'s cached read-only preview browsable on return!
+    const revokeBeforeSwitch = revokeCalls.length;
+    await user.click(screen.getByRole("button", { name: /Select drive/i }));
+    await user.click(
+      within(screen.getByRole("listbox", { name: /Available drives/i })).getByRole(
+        "option",
+        { name: /Data.*D:/i },
+      ),
+    );
+    expect(revokeCalls.length).toBeGreaterThan(revokeBeforeSwitch);
+    await user.click(screen.getByRole("button", { name: /Select drive/i }));
+    await user.click(
+      within(screen.getByRole("listbox", { name: /Available drives/i })).getByRole(
+        "option",
+        { name: /System.*C:/i },
+      ),
+    );
+    // Cached preview candidate is still visible without rescanning, and starts unchecked
+    const cachedCheckbox = await screen.findByRole("checkbox", {
+      name: /Select MSI9f1a\.tmp/i,
+    });
+    expect(cachedCheckbox).not.toBeChecked();
+
+    // 5. Genuine fresh confirmation on the cached preview authorizes and executes once!
+    await user.click(cachedCheckbox);
+    await user.click(
+      screen.getByRole("button", {
+        name: /Permanently delete selected files/i,
+      }),
+    );
+    const freshDelDialog = await screen.findByRole("dialog", {
+      name: /Permanently delete 1 file\?/i,
+    });
+    const confirmBtn = await within(freshDelDialog).findByRole("button", {
+      name: /Confirm Permanent Delete \(1\)/i,
+    });
+    expect(confirmBtn).not.toBeDisabled();
+    await user.click(confirmBtn);
+
+    expect(deleteCalls).toBe(1);
+    expect(moveCalls).toBe(0);
+    expect(backendConfirmations.size).toBe(0);
+
+    // 6. Toggling an Advanced folder scope calls `revokeCleanupPreviewSession`
+    const scopeCheckbox = screen
+      .getAllByRole("checkbox")
+      .find((el) =>
+        el.parentElement?.textContent?.includes("C:\\Projects\\rc3-demo"),
+      );
+    expect(scopeCheckbox).toBeDefined();
+    await user.click(scopeCheckbox!);
+    expect(revokePreviewCalls.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("renders Linux volumes, preserves case-sensitive POSIX paths, shows File Manager actions, and enforces fail-closed read-only mode", async () => {
+    const user = userEvent.setup();
+    const revealedCalls: Array<{
+      volumeId: string;
+      path: string;
+      isFile: boolean;
+    }> = [];
+
+    const linuxRootVol: VolumeInfo = {
+      volumeId: "linux-uuid:root-ext4",
+      stableIdKind: "volume_guid",
+      isStableId: true,
+      driveLetter: null,
+      mountPoint: "/",
+      label: "UbuntuRoot",
+      displayName: "UbuntuRoot (/)",
+      fileSystem: "ext4",
+      driveType: "fixed",
+      isRemovable: false,
+      status: "ready",
+      capacity: {
+        totalBytes: 512 * 1024 * 1024 * 1024,
+        usedBytes: 312 * 1024 * 1024 * 1024,
+        freeBytes: 200 * 1024 * 1024 * 1024,
+        availableFreeBytes: 188 * 1024 * 1024 * 1024,
+        percentUsed: 60.94,
+        hasQuotaRestriction: false,
+      },
+      callerAvailableFreeBytes: 188 * 1024 * 1024 * 1024,
+      unavailableReason: null,
+      statusMessage: null,
+      observedAt: "2026-12-15T15:00:00Z",
+    };
+
+    const linuxDataVol: VolumeInfo = {
+      ...linuxRootVol,
+      volumeId: "linux-uuid:nvme-work",
+      mountPoint: "/mnt/work",
+      label: "Work",
+      displayName: "Work (/mnt/work)",
+      fileSystem: "btrfs",
+      containerId: "btrfs-pool:/dev/nvme0n1p3",
+      capacityNote:
+        "Shared Btrfs pool (/dev/nvme0n1p3): free space is shared across mounted subvolumes.",
+    };
+
+    const linuxScan: ScanSummary = {
+      ...SAMPLE_SCAN_SUMMARY_C,
+      scanId: "scan-linux-1",
+      volumeId: linuxRootVol.volumeId,
+      mountPointAtScan: "/",
+      topEntries: [
+        {
+          name: "home",
+          relativePath: "home",
+          kind: "directory",
+          logicalBytes: 120 * 1024 * 1024 * 1024,
+          allocatedBytes: 120 * 1024 * 1024 * 1024,
+          filesCount: 42_000,
+          foldersCount: 3_100,
+          skippedCount: 0,
+        },
+      ],
+    };
+
+    const linuxVideosListing: ExplorerListingResponse = {
+      scanId: linuxScan.scanId,
+      volumeId: linuxRootVol.volumeId,
+      currentDirId: 12,
+      parentDirId: 0,
+      currentPath: "/home/tester/Videos",
+      breadcrumbs: [
+        { dirId: 0, name: "/" },
+        { dirId: 12, name: "Videos" },
+      ],
+      dirTotalAllocatedBytes: 6 * 1024 * 1024 * 1024,
+      dirTotalLogicalBytes: 6 * 1024 * 1024 * 1024,
+      dirTotalFilesCount: 2,
+      dirTotalFoldersCount: 0,
+      dirTotalSkippedCount: 0,
+      filteredAllocatedBytes: 6 * 1024 * 1024 * 1024,
+      filteredLogicalBytes: 6 * 1024 * 1024 * 1024,
+      filteredFilesCount: 2,
+      categoryBreakdown: [
+        {
+          category: "archives",
+          allocatedBytes: 6 * 1024 * 1024 * 1024,
+          logicalBytes: 6 * 1024 * 1024 * 1024,
+          filesCount: 2,
+        },
+      ],
+      treemapTiles: [],
+      totalMeasuredItems: 2,
+      totalSkippedItems: 0,
+      offset: 0,
+      limit: 120,
+      revealedIndex: null,
+      items: [
+        {
+          key: "file:Archive.tar",
+          kind: "file",
+          dirId: null,
+          name: "Archive.tar",
+          extension: "tar",
+          allocatedBytes: 4 * 1024 * 1024 * 1024,
+          logicalBytes: 4 * 1024 * 1024 * 1024,
+          filesCount: 1,
+          foldersCount: 0,
+          skippedCount: 0,
+          category: "archives",
+          skipReason: null,
+          safetyHint: {
+            safetyClass: "unknown_or_unverified",
+            reasonCode: "approved_user_location",
+            isStructurallyProtected: false,
+            badgeLabel: "User file • Read-only",
+            detailHeadline: "This file can't be deleted in GRAVITY.",
+            detailReason:
+              "Verified user file on Linux; destructive in-app deletion is held fail-closed read-only.",
+            uninstallGuidance: null,
+            installedGame: null,
+            launcherLabel: null,
+          },
+        },
+        {
+          key: "file:archive.tar",
+          kind: "file",
+          dirId: null,
+          name: "archive.tar",
+          extension: "tar",
+          allocatedBytes: 2 * 1024 * 1024 * 1024,
+          logicalBytes: 2 * 1024 * 1024 * 1024,
+          filesCount: 1,
+          foldersCount: 0,
+          skippedCount: 0,
+          category: "archives",
+          skipReason: null,
+          safetyHint: {
+            safetyClass: "unknown_or_unverified",
+            reasonCode: "approved_user_location",
+            isStructurallyProtected: false,
+            badgeLabel: "User file • Read-only",
+            detailHeadline: "This file can't be deleted in GRAVITY.",
+            detailReason:
+              "Verified user file on Linux; destructive in-app deletion is held fail-closed read-only.",
+            uninstallGuidance: null,
+            installedGame: null,
+            launcherLabel: null,
+          },
+        },
+      ],
+    };
+
+    useSettingsStore.setState({
+      settings: { ...DEFAULT_USER_SETTINGS, aiSummaryMode: "external_https" },
+      appInfo: {
+        appName: "GRAVITY — Intelligent Storage Detective",
+        tagline: "Every gigabyte has a story.",
+        version: "1.3.0",
+        phase: "v1.3.0 — GRAVITY Orbit (Cross-Platform)",
+        databasePath:
+          "/home/tester/.local/share/com.gravity.storagedetective/gravity.db",
+        logDirectory:
+          "/home/tester/.local/share/com.gravity.storagedetective/logs",
+        schemaVersion: 10,
+        telemetryEnabled: false,
+        osPlatform: "linux",
+        capabilities: {
+          osFamily: "linux",
+          arch: "x86_64",
+          pathSeparator: "/",
+          defaultCaseSensitivePaths: true,
+          supportsVerifiedManualDelete: false,
+          supportsVerifiedCleanupDelete: false,
+          supportsVerifiedQuarantine: false,
+          supportsReadOnlyCleanupInspection: true,
+          supportsSystemTray: true,
+          supportsSecureAiKeyStore: false,
+          osDisplayName: "Linux",
+          fileManagerName: "File Manager",
+          revealActionLabel: "Show in File Manager",
+          trashName: "Trash",
+          destructiveReadOnlyReason:
+            "In-app file deletion and Quarantine moves are held in fail-closed read-only mode on Linux. Use Show in File Manager to inspect items safely.",
+        },
+      },
+      isLoaded: true,
+    });
+
+    useDriveStore.setState({
+      volumes: [linuxRootVol, linuxDataVol],
+      selectedVolumeId: linuxRootVol.volumeId,
+      selectedVolume: linuxRootVol,
+    });
+
+    useScanStore.setState({
+      usableSummariesByVolume: { [linuxRootVol.volumeId]: linuxScan },
+      lastAttemptByVolume: { [linuxRootVol.volumeId]: linuxScan },
+    });
+
+    useExplorerStore.setState({
+      viewsByVolume: {
+        [linuxRootVol.volumeId]: {
+          scanId: linuxScan.scanId,
+          currentDirId: 12,
+          categoryFilter: null,
+          sortField: "estimated_bytes",
+          sortDirection: "desc",
+          listing: linuxVideosListing,
+          items: linuxVideosListing.items,
+          windowOffset: 0,
+          highlightedKey: null,
+          revealRequest: null,
+          mapNotice: null,
+          pendingRootEntryName: null,
+          isLoading: false,
+          isLoadingMore: false,
+          isLoadingEarlier: false,
+          error: null,
+        },
+      },
+      syncVolumeScan: async () => {},
+      showInExplorer: async (volumeId, path, isFile) => {
+        revealedCalls.push({
+          volumeId: volumeId ?? "",
+          path,
+          isFile: Boolean(isFile),
+        });
+      },
+    });
+
+    useCleanupStore.setState({
+      previewByVolume: {
+        [linuxRootVol.volumeId]: {
+          previewId: "linux-prev-1",
+          generatedAt: "2026-12-15T15:05:00Z",
+          mode: "drive_scan",
+          outcome: "completed",
+          targetVolumeId: linuxRootVol.volumeId,
+          targetMountPoint: "/",
+          volumeFreeBytesAtScan: 200 * 1024 * 1024 * 1024,
+          coverageExplanation: "Checked /tmp and /var/tmp in read-only mode.",
+          staleBuildDays: 14,
+          tempStaleHours: 24,
+          scannedScopesCount: 2,
+          candidates: [
+            {
+              candidateId: "linux-tmp-1",
+              volumeId: linuxRootVol.volumeId,
+              scopeId: "tmp",
+              scopeLabel: "System Temp (/tmp)",
+              path: "/tmp/tmp.A9b8C7d6E5",
+              name: "tmp.A9b8C7d6E5",
+              entryKind: "file",
+              category: "temporary_file",
+              safetyLevel: "safe_temp",
+              ruleId: "posix_mktemp_file",
+              reason:
+                "POSIX mktemp scratch file (tmp.*) in System Temp (/tmp) · last modified 5 days ago",
+              logicalBytes: 64 * 1024 * 1024,
+              allocatedBytes: 64 * 1024 * 1024,
+              filesCount: 1,
+              lastModifiedAt: "2026-12-10T15:00:00Z",
+              ageSecs: 5 * 86_400,
+              hasSharedHardlinks: false,
+              canPermanentDelete: false,
+            },
+          ],
+          totalAllocatedBytes: 64 * 1024 * 1024,
+          totalLogicalBytes: 64 * 1024 * 1024,
+          skippedReparseCount: 0,
+          skippedAccessDeniedCount: 0,
+          skippedInUseOrCloudCount: 0,
+          skippedHardlinkCount: 0,
+          skippedProtectedCount: 0,
+          skippedSamples: [],
+          wasCancelled: false,
+        },
+      },
+      preview: null,
+      syncActiveVolumePreview: (volId) => {
+        const pv = volId ? useCleanupStore.getState().previewByVolume[volId] ?? null : null;
+        useCleanupStore.setState({ preview: pv, activeVolumeId: volId });
+      },
+    });
+
+    render(<App />);
+
+    // Open Files -> verify fail-closed read-only banner, distinct case-sensitive rows, zero checkboxes, and Show in File Manager
+    await user.click(screen.getByRole("button", { name: /^Files$/i }));
+    expect(
+      screen.getByTestId("platform-readonly-files-banner"),
+    ).toHaveTextContent(/fail-closed read-only mode on Linux/i);
+    expect(screen.getAllByText("Archive.tar").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("archive.tar")).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Delete permanently/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getAllByText("Archive.tar")[0]!);
+    expect(
+      screen.getByText("/home/tester/Videos/Archive.tar"),
+    ).toBeInTheDocument();
+    const revealBtns = screen.getAllByRole("button", {
+      name: /^Show in File Manager$/i,
+    });
+    await user.click(revealBtns[0]!);
+    expect(revealedCalls).toContainEqual({
+      volumeId: linuxRootVol.volumeId,
+      path: "/home/tester/Videos/Archive.tar",
+      isFile: true,
+    });
+
+    // Open Cleanup -> verify POSIX mktemp rule, zero checkboxes/destructive buttons, Linux Free Space label, and Show in File Manager action
+    await user.click(screen.getByRole("button", { name: /^Cleanup$/i }));
+    expect(
+      screen.getByTestId("platform-readonly-cleanup-banner"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("tmp.A9b8C7d6E5")).toBeInTheDocument();
+    expect(screen.getByText(/POSIX mktemp scratch/i)).toBeInTheDocument();
+    expect(screen.getByText("Linux Free Space (Current)")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", { name: /Select tmp\.A9b8C7d6E5/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Permanently delete/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^Quarantine…$/i }),
+    ).not.toBeInTheDocument();
+
+    // Open Settings -> verify Linux Secret Service copy and disabled key input when keyring is unavailable
+    await user.click(screen.getByRole("button", { name: /Settings/i }));
+    expect(
+      screen.getByText("Linux Secret Service API Key"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Keyring Unavailable")).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("Optional AI provider API key"),
+    ).toBeDisabled();
+  });
+
+  it("renders macOS APFS shared-container notes, traffic-light window chrome, Command shortcuts, Reveal in Finder, and Keychain settings", async () => {
+    const navigatedDirs: number[] = [];
+
+    const macRootVol: VolumeInfo = {
+      volumeId: "macos-uuid:apfs-data-0001",
+      stableIdKind: "volume_guid",
+      isStableId: true,
+      driveLetter: null,
+      mountPoint: "/",
+      label: "Macintosh HD",
+      displayName: "Macintosh HD (/)",
+      fileSystem: "APFS",
+      driveType: "fixed",
+      isRemovable: false,
+      status: "ready",
+      capacity: {
+        totalBytes: 1000 * 1024 * 1024 * 1024,
+        usedBytes: 640 * 1024 * 1024 * 1024,
+        freeBytes: 360 * 1024 * 1024 * 1024,
+        availableFreeBytes: 360 * 1024 * 1024 * 1024,
+        percentUsed: 64.0,
+        hasQuotaRestriction: false,
+      },
+      callerAvailableFreeBytes: 360 * 1024 * 1024 * 1024,
+      unavailableReason: null,
+      statusMessage: null,
+      observedAt: "2026-12-15T16:00:00Z",
+      containerId: "apfs-container:disk3",
+      capacityNote:
+        "APFS shared container (disk3): free space is shared across container volumes and excludes macOS purgeable space until reclaimed.",
+    };
+
+    const macScan: ScanSummary = {
+      ...SAMPLE_SCAN_SUMMARY_C,
+      scanId: "scan-mac-1",
+      volumeId: macRootVol.volumeId,
+      mountPointAtScan: "/",
+    };
+
+    const macMoviesListing: ExplorerListingResponse = {
+      scanId: macScan.scanId,
+      volumeId: macRootVol.volumeId,
+      currentDirId: 42,
+      parentDirId: 7,
+      currentPath: "/Users/creator/Movies",
+      breadcrumbs: [
+        { dirId: 0, name: "/" },
+        { dirId: 7, name: "creator" },
+        { dirId: 42, name: "Movies" },
+      ],
+      dirTotalAllocatedBytes: 12 * 1024 * 1024 * 1024,
+      dirTotalLogicalBytes: 12 * 1024 * 1024 * 1024,
+      dirTotalFilesCount: 1,
+      dirTotalFoldersCount: 0,
+      dirTotalSkippedCount: 0,
+      filteredAllocatedBytes: 12 * 1024 * 1024 * 1024,
+      filteredLogicalBytes: 12 * 1024 * 1024 * 1024,
+      filteredFilesCount: 1,
+      categoryBreakdown: [],
+      treemapTiles: [],
+      totalMeasuredItems: 1,
+      totalSkippedItems: 0,
+      offset: 0,
+      limit: 120,
+      revealedIndex: null,
+      items: [
+        {
+          key: "file:FinalCut.mov",
+          kind: "file",
+          dirId: null,
+          name: "FinalCut.mov",
+          extension: "mov",
+          allocatedBytes: 12 * 1024 * 1024 * 1024,
+          logicalBytes: 12 * 1024 * 1024 * 1024,
+          filesCount: 1,
+          foldersCount: 0,
+          skippedCount: 0,
+          category: "videos",
+          skipReason: null,
+          safetyHint: {
+            safetyClass: "unknown_or_unverified",
+            reasonCode: "approved_user_location",
+            isStructurallyProtected: false,
+            badgeLabel: "User file • Read-only",
+            detailHeadline: "This file can't be deleted in GRAVITY.",
+            detailReason:
+              "Verified user file on macOS; use Reveal in Finder to move items to Trash.",
+            uninstallGuidance: null,
+            installedGame: null,
+            launcherLabel: null,
+          },
+        },
+      ],
+    };
+
+    useSettingsStore.setState({
+      settings: { ...DEFAULT_USER_SETTINGS, aiSummaryMode: "external_https" },
+      appInfo: {
+        appName: "GRAVITY — Intelligent Storage Detective",
+        tagline: "Every gigabyte has a story.",
+        version: "1.3.0",
+        phase: "v1.3.0 — GRAVITY Orbit (Cross-Platform)",
+        databasePath:
+          "/Users/creator/Library/Application Support/com.gravity.storagedetective/gravity.db",
+        logDirectory:
+          "/Users/creator/Library/Application Support/com.gravity.storagedetective/logs",
+        schemaVersion: 10,
+        telemetryEnabled: false,
+        osPlatform: "macos",
+        capabilities: {
+          osFamily: "macos",
+          arch: "aarch64",
+          pathSeparator: "/",
+          defaultCaseSensitivePaths: false,
+          supportsVerifiedManualDelete: false,
+          supportsVerifiedCleanupDelete: false,
+          supportsVerifiedQuarantine: false,
+          supportsReadOnlyCleanupInspection: true,
+          supportsSystemTray: true,
+          supportsSecureAiKeyStore: true,
+          osDisplayName: "macOS",
+          fileManagerName: "Finder",
+          revealActionLabel: "Reveal in Finder",
+          trashName: "Trash",
+          destructiveReadOnlyReason:
+            "In-app file deletion and Quarantine moves are held in fail-closed read-only mode on macOS. Use Reveal in Finder to inspect items or move files to Trash safely.",
+        },
+      },
+      isLoaded: true,
+    });
+
+    useDriveStore.setState({
+      volumes: [macRootVol],
+      selectedVolumeId: macRootVol.volumeId,
+      selectedVolume: macRootVol,
+    });
+
+    useScanStore.setState({
+      usableSummariesByVolume: { [macRootVol.volumeId]: macScan },
+      lastAttemptByVolume: { [macRootVol.volumeId]: macScan },
+    });
+
+    useExplorerStore.setState({
+      viewsByVolume: {
+        [macRootVol.volumeId]: {
+          scanId: macScan.scanId,
+          currentDirId: 42,
+          categoryFilter: null,
+          sortField: "estimated_bytes",
+          sortDirection: "desc",
+          listing: macMoviesListing,
+          items: macMoviesListing.items,
+          windowOffset: 0,
+          highlightedKey: null,
+          revealRequest: null,
+          mapNotice: null,
+          pendingRootEntryName: null,
+          isLoading: false,
+          isLoadingMore: false,
+          isLoadingEarlier: false,
+          error: null,
+        },
+      },
+      syncVolumeScan: async () => {},
+      navigateToDir: async (_volId, _scanId, dirId) => {
+        navigatedDirs.push(dirId);
+      },
+    });
+
+    render(<App />);
+
+    // APFS capacity note is rendered on My drive, and Windows custom min/max/close buttons are hidden for macOS traffic lights
+    expect(screen.getByTestId("volume-capacity-note")).toHaveTextContent(
+      /APFS shared container \(disk3\)/i,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Minimize window" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Close window" }),
+    ).not.toBeInTheDocument();
+
+    // Command+2 switches to Files; Command+ArrowUp ascends to parent folder (dirId 7)
+    fireEvent.keyDown(window, { key: "2", metaKey: true });
+    expect(
+      await screen.findByRole("button", { name: /^Reveal in Finder$/i }),
+    ).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "ArrowUp", metaKey: true });
+    expect(navigatedDirs).toContain(7);
+
+    // Right-click file opens read-only context menu with Reveal in Finder and no Delete permanently…
+    fireEvent.contextMenu(screen.getAllByText("FinalCut.mov")[0]!);
+    const ctxMenu = await screen.findByRole("menu");
+    expect(
+      within(ctxMenu).getByRole("menuitem", { name: /Reveal in Finder/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(ctxMenu).queryByRole("menuitem", { name: /Delete permanently/i }),
+    ).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Command+5 opens Settings -> macOS Keychain API Key is active
+    fireEvent.keyDown(window, { key: "5", metaKey: true });
+    expect(
+      await screen.findByText("macOS Keychain API Key"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("Optional AI provider API key"),
+    ).not.toBeDisabled();
   });
 });

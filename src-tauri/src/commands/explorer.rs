@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use tauri::State;
@@ -51,7 +52,12 @@ pub async fn get_explorer_listing(
     let app = state.inner().clone();
     tokio::task::spawn_blocking(move || {
         let tree = load_or_decode_scan_tree(&app, &volume_id, &scan_id)?;
-        tree.query_listing(&request)
+        let mount_path = Path::new(&tree.mount_point);
+        let has_win = tree.tree_has_windows_root_dir();
+        app.cleanup
+            .with_safety_policy_context(&volume_id, mount_path, has_win, |policy_ctx| {
+                tree.query_listing_with_policy(&request, policy_ctx)
+            })?
     })
     .await
     .map_err(|join_err| {
@@ -75,7 +81,12 @@ pub async fn get_largest_files(
     let app = state.inner().clone();
     tokio::task::spawn_blocking(move || {
         let tree = load_or_decode_scan_tree(&app, &volume_id, &scan_id)?;
-        tree.query_largest_files(&request)
+        let mount_path = Path::new(&tree.mount_point);
+        let has_win = tree.tree_has_windows_root_dir();
+        app.cleanup
+            .with_safety_policy_context(&volume_id, mount_path, has_win, |policy_ctx| {
+                tree.query_largest_files_with_policy(&request, policy_ctx)
+            })?
     })
     .await
     .map_err(|join_err| AppError::Internal(format!("Largest files worker failure: {join_err}")))?

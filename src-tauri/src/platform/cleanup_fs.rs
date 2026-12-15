@@ -3,6 +3,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::domain::platform::FileObjectId;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupNodeProbe {
     pub exists: bool,
@@ -16,9 +18,11 @@ pub struct CleanupNodeProbe {
     pub allocated_bytes: u64,
     pub modified_time_100ns: u64,
     pub creation_time_100ns: u64,
-    pub file_id: Option<(u32, u64)>,
+    pub file_id: Option<FileObjectId>,
     pub hardlink_count: u32,
     pub is_in_use: bool,
+    pub owner_uid: Option<u32>,
+    pub is_immutable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,14 +41,57 @@ pub struct CleanupChildEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCanonicalPaths {
+    /// Canonical long-name path re-anchored under `mount_root` (expands 8.3 aliases while
+    /// preserving logical volume mount root on real drives, secondary volumes, and `subst` mounts).
+    pub mount_anchored_path: PathBuf,
+    /// Underlying Win32 `GetFinalPathNameByHandleW` DOS path on the host filesystem.
+    pub host_final_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedRegularFileTarget {
     pub volume_id: String,
     pub mount_root: PathBuf,
     pub logical_bytes: u64,
     pub modified_time_100ns: u64,
     pub creation_time_100ns: u64,
-    pub file_id: (u32, u64),
+    pub file_id: FileObjectId,
     pub require_single_hardlink: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifiedMoveEntryKind {
+    RegularFile {
+        logical_bytes: u64,
+        modified_time_100ns: u64,
+        creation_time_100ns: u64,
+        file_id: FileObjectId,
+        require_single_hardlink: bool,
+    },
+    Directory {
+        root_creation_time_100ns: u64,
+        root_file_id: FileObjectId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMoveTarget {
+    pub volume_id: String,
+    pub mount_root: PathBuf,
+    pub kind: VerifiedMoveEntryKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifiedMoveOutcome {
+    /// `SetFileInformationByHandle(..., FileRenameInfo)` committed in the OS kernel and post-rename
+    /// handle verification confirmed the open handle's canonical DOS path matches `dst`.
+    CommittedVerified,
+    /// `SetFileInformationByHandle(..., FileRenameInfo)` committed in the OS kernel (the open
+    /// handle's target was renamed), but the subsequent post-rename path verification query failed
+    /// or returned an unexpected path. Callers must preserve manifests and recovery records and
+    /// must never report the source as intact at `src` or the payload as remaining in the vault.
+    CommittedNeedsReconciliation { warning: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +149,15 @@ pub trait CleanupFsOps: Send + Sync {
         stop_at_mount: &Path,
     ) -> Result<(), CleanupFsError>;
 
+    /// Resolves `path` to its canonical long-name path (expanding 8.3 short names and verifying
+    /// strict containment inside `mount_root`) without opening file data streams or hydrating
+    /// cloud placeholders.
+    fn resolve_canonical_path_within_mount(
+        &self,
+        path: &Path,
+        mount_root: &Path,
+    ) -> Result<ResolvedCanonicalPaths, CleanupFsError>;
+
     fn probe_entry(
         &self,
         path: &Path,
@@ -125,7 +181,29 @@ pub trait CleanupFsOps: Send + Sync {
 
     fn ensure_plain_dir_all(&self, dir: &Path, stop_at_mount: &Path) -> Result<(), CleanupFsError>;
 
-    fn atomic_move_same_volume(&self, src: &Path, dst: &Path) -> Result<(), CleanupFsError>;
+    /// Opens an exclusive Win32 `HANDLE` to `src` (`dwShareMode = 0`, `FILE_FLAG_OPEN_REPARSE_POINT`),
+    /// verifies canonical containment, attributes, link count, timestamps, size, and NTFS
+    /// `(volume_serial, file_index)` identity directly on THAT open handle, opens and pins the
+    /// destination parent directory handle with `FILE_SHARE_READ | FILE_SHARE_WRITE` (omitting
+    /// `FILE_SHARE_DELETE`, which Windows NTFS requires for `SetFileInformationByHandle` while
+    /// blocking directory deletion, directory rename, and ancestor rename), and renames the open
+    /// source handle via
+    /// `SetFileInformationByHandle(..., FileRenameInfo)` with `FILE_RENAME_INFO.RootDirectory = NULL`,
+    /// `ReplaceIfExists = FALSE`, and the extended-length canonical absolute destination path derived
+    /// from `GetFinalPathNameByHandleW` on the pinned destination parent handle (never overwriting
+    /// existing targets and never falling back to path-based `MoveFileExW` or deletion).
+    ///
+    /// Returns `Err(CleanupFsError)` strictly for confirmed pre-mutation failures (before
+    /// `SetFileInformationByHandle` commits), `Ok(VerifiedMoveOutcome::CommittedVerified)` when
+    /// both the kernel rename and post-rename handle path check succeed, and
+    /// `Ok(VerifiedMoveOutcome::CommittedNeedsReconciliation)` if the kernel rename succeeded
+    /// before a post-rename path query failure or mismatch.
+    fn move_verified_entry_same_volume(
+        &self,
+        src: &Path,
+        dst: &Path,
+        expected: &VerifiedMoveTarget,
+    ) -> Result<VerifiedMoveOutcome, CleanupFsError>;
 
     /// Rechecks drive, ancestor chain, attributes, exclusive share state (`dwShareMode = 0`),
     /// single hard-link count (`nNumberOfLinks == 1`), canonical handle path, timestamps, size,
@@ -138,8 +216,65 @@ pub trait CleanupFsOps: Send + Sync {
     ) -> Result<(), CleanupFsError>;
 
     /// Removes `slot_dir/manifest.json` and calls non-recursive `remove_dir` on `slot_dir`
-    /// (and its parent batch folder if also empty). Never deletes `payload` or `payload.staging`.
-    fn cleanup_empty_quarantine_slot(&self, slot_dir: &Path);
+    /// (and its parent batch folder if also empty) ONLY when `payload` and `payload.staging`
+    /// are positively confirmed absent and `list_dir_entries` confirms no other entries exist.
+    /// Never deletes `payload` or `payload.staging`, and preserves `manifest.json` whenever any
+    /// probe or directory listing fails (uncertain status).
+    fn cleanup_empty_quarantine_slot(&self, slot_dir: &Path) {
+        let Ok(slot_probe) = self.probe_entry(slot_dir, 4096, false) else {
+            return;
+        };
+        if !slot_probe.exists || !slot_probe.is_dir || slot_probe.is_name_surrogate_reparse {
+            return;
+        }
+
+        let is_confirmed_absent = |res: Result<CleanupNodeProbe, CleanupFsError>| -> bool {
+            match res {
+                Ok(p) => !p.exists,
+                Err(CleanupFsError::NotFound) => true,
+                Err(_) => false,
+            }
+        };
+
+        if !is_confirmed_absent(self.probe_entry(&slot_dir.join("payload"), 4096, false))
+            || !is_confirmed_absent(self.probe_entry(
+                &slot_dir.join("payload.staging"),
+                4096,
+                false,
+            ))
+        {
+            return;
+        }
+
+        let mut has_non_manifest_entry = false;
+        let list_res = self.list_dir_entries(slot_dir, &mut |entry| {
+            if !entry
+                .name
+                .to_string_lossy()
+                .eq_ignore_ascii_case("manifest.json")
+            {
+                has_non_manifest_entry = true;
+                return false;
+            }
+            true
+        });
+        if list_res.is_err() || has_non_manifest_entry {
+            return;
+        }
+
+        let manifest_path = slot_dir.join("manifest.json");
+        if let Ok(m_probe) = self.probe_entry(&manifest_path, 4096, false) {
+            if m_probe.exists && !m_probe.is_dir && !m_probe.is_name_surrogate_reparse {
+                let _ = std::fs::remove_file(&manifest_path);
+            }
+        }
+
+        if std::fs::remove_dir(slot_dir).is_ok() {
+            if let Some(batch_dir) = slot_dir.parent() {
+                let _ = std::fs::remove_dir(batch_dir);
+            }
+        }
+    }
 
     fn pick_folder_dialog(&self, title: &str) -> Option<PathBuf>;
 

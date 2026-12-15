@@ -10,6 +10,8 @@ export interface PermanentDeleteModalProps {
   readonly driveLabel: string;
   readonly unitSystem: UnitSystem;
   readonly isDeleting: boolean;
+  readonly isPreparing?: boolean;
+  readonly canConfirm?: boolean;
   readonly onCancel: () => void;
   readonly onConfirmDelete: () => void;
 }
@@ -27,6 +29,8 @@ export function PermanentDeleteModal({
   driveLabel,
   unitSystem,
   isDeleting,
+  isPreparing = false,
+  canConfirm = true,
   onCancel,
   onConfirmDelete,
 }: PermanentDeleteModalProps) {
@@ -146,11 +150,13 @@ export function PermanentDeleteModal({
           <Button
             variant="danger"
             onClick={onConfirmDelete}
-            disabled={isDeleting}
+            disabled={isDeleting || isPreparing || !canConfirm}
           >
             {isDeleting
               ? "Deleting…"
-              : `Confirm Permanent Delete (${count})`}
+              : isPreparing
+                ? "Verifying…"
+                : `Confirm Permanent Delete (${count})`}
           </Button>
         </div>
       </div>

@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 
 use crate::domain::error::{AppError, AppResult};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 9;
+pub const LATEST_SCHEMA_VERSION: i64 = 10;
 
 struct Migration {
     version: i64,
@@ -404,6 +404,49 @@ const MIGRATIONS: &[Migration] = &[
 
             CREATE INDEX IF NOT EXISTS idx_ai_request_audit_log_created
                 ON ai_request_audit_log (created_at DESC, request_id DESC);
+        "#,
+    },
+    Migration {
+        version: 10,
+        name: "0010_cross_platform_scope_keys",
+        sql: r#"
+            CREATE TABLE cleanup_scope_roots_v10 (
+                scope_id           TEXT PRIMARY KEY,
+                volume_id          TEXT NOT NULL,
+                root_path          TEXT NOT NULL,
+                normalized_key     TEXT NOT NULL UNIQUE,
+                label              TEXT NOT NULL,
+                enabled            INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                added_at           TEXT NOT NULL,
+                last_previewed_at  TEXT
+            );
+
+            INSERT INTO cleanup_scope_roots_v10 (
+                scope_id, volume_id, root_path, normalized_key, label, enabled, added_at, last_previewed_at
+            )
+            SELECT
+                scope_id,
+                volume_id,
+                root_path,
+                CASE
+                    WHEN root_path LIKE '/%' THEN
+                        CASE
+                            WHEN TRIM(root_path) = '/' THEN '/'
+                            ELSE RTRIM(TRIM(root_path), '/')
+                        END
+                    ELSE LOWER(RTRIM(REPLACE(TRIM(root_path), '/', '\'), '\'))
+                END,
+                label,
+                enabled,
+                added_at,
+                last_previewed_at
+            FROM cleanup_scope_roots;
+
+            DROP TABLE cleanup_scope_roots;
+            ALTER TABLE cleanup_scope_roots_v10 RENAME TO cleanup_scope_roots;
+
+            CREATE INDEX IF NOT EXISTS idx_cleanup_scope_roots_volume
+                ON cleanup_scope_roots (volume_id, added_at ASC);
         "#,
     },
 ];

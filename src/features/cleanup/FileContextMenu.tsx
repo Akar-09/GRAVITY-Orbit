@@ -1,7 +1,16 @@
 import { useEffect, useRef } from "react";
-import { Copy, FolderOpen, Loader2, ShieldAlert, Trash2 } from "lucide-react";
+import {
+  Copy,
+  FolderOpen,
+  Loader2,
+  Lock,
+  ShieldAlert,
+  Trash2,
+} from "lucide-react";
 import { useExplorerStore } from "../explorer/explorerStore";
+import { useSettingsStore } from "../settings/settingsStore";
 import { formatBytes } from "../../services/format/bytes";
+import { resolvePlatformProfile } from "../../services/platform/platform";
 import type { UnitSystem } from "../../types/settings";
 import type { FileContextMenuState } from "./manualDeleteStore";
 
@@ -12,8 +21,8 @@ export interface FileContextMenuProps {
   readonly onClose: () => void;
 }
 
-const MENU_WIDTH_PX = 280;
-const MENU_ESTIMATED_HEIGHT_PX = 196;
+const MENU_WIDTH_PX = 292;
+const MENU_ESTIMATED_HEIGHT_PX = 212;
 
 export function FileContextMenu({
   menu,
@@ -24,6 +33,8 @@ export function FileContextMenu({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const showInExplorer = useExplorerStore((s) => s.showInExplorer);
+  const appInfo = useSettingsStore((s) => s.appInfo);
+  const platformProfile = resolvePlatformProfile(appInfo);
 
   useEffect(() => {
     if (!menu) {
@@ -86,11 +97,19 @@ export function FileContextMenu({
   const count = menu.targetFiles.length;
   const singleFile = count === 1 ? menu.targetFiles[0] : undefined;
   const inspection = menu.inspection;
-  const canShowDelete = Boolean(inspection && inspection.removableCount > 0);
-  const blockedMessage =
+  const canShowDelete = Boolean(
+    inspection && inspection.removableCount > 0 && inspection.sessionId,
+  );
+  const firstTarget = inspection?.targets[0];
+  const isProtectedBlock = firstTarget?.safetyClass === "protected";
+  const blockedBadge =
     inspection && inspection.removableCount === 0
-      ? (inspection.targets[0]?.blockMessage ??
-        "Current Windows user is not allowed to remove this file.")
+      ? (firstTarget?.badgeLabel ?? "Protected")
+      : null;
+  const blockedMessage = !platformProfile.supportsVerifiedManualDelete
+    ? platformProfile.destructiveReadOnlyReason
+    : inspection && inspection.removableCount === 0
+      ? (firstTarget?.blockMessage ?? "This file can't be deleted in GRAVITY.")
       : (menu.error?.message ?? null);
 
   const handleMenuKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
@@ -156,9 +175,17 @@ export function FileContextMenu({
             ? singleFile?.name
             : `${count.toLocaleString()} files selected`}
         </div>
-        {inspection && inspection.removableCount > 0 ? (
+        {canShowDelete && inspection ? (
           <div className="mt-0.5 font-mono text-[11px] text-[var(--color-text-secondary)] tabular-nums">
             {formatBytes(inspection.totalEstimatedBytes, unitSystem)} estimated
+            {inspection.blockedCount > 0
+              ? ` · ${inspection.blockedCount} protected skipped`
+              : ""}
+          </div>
+        ) : blockedBadge ? (
+          <div className="mt-0.5 flex items-center gap-1 text-[11px] font-medium text-[var(--color-text-secondary)]">
+            <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span className="truncate">{blockedBadge}</span>
           </div>
         ) : null}
       </div>
@@ -173,7 +200,7 @@ export function FileContextMenu({
               className="h-3.5 w-3.5 animate-spin text-[var(--color-accent-text)]"
               aria-hidden="true"
             />
-            <span>Checking Windows permissions…</span>
+            <span>Checking file safety…</span>
           </div>
         ) : canShowDelete ? (
           <button
@@ -201,13 +228,25 @@ export function FileContextMenu({
         ) : blockedMessage ? (
           <div
             role="note"
-            className="flex items-start gap-2 px-3 py-2 text-[11px] text-[var(--color-text-secondary)]"
+            className="space-y-0.5 border-b border-[var(--color-border-subtle)] px-3 py-2 text-[11px]"
           >
-            <ShieldAlert
-              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--color-warning)]"
-              aria-hidden="true"
-            />
-            <span>{blockedMessage}</span>
+            <div className="flex items-center gap-1.5 font-semibold text-[var(--color-text-primary)]">
+              {isProtectedBlock ? (
+                <Lock
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-secondary)]"
+                  aria-hidden="true"
+                />
+              ) : (
+                <ShieldAlert
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--color-warning)]"
+                  aria-hidden="true"
+                />
+              )}
+              <span>This file can&rsquo;t be deleted in GRAVITY.</span>
+            </div>
+            <p className="leading-snug text-[var(--color-text-secondary)]">
+              {blockedMessage}
+            </p>
           </div>
         ) : null}
 
@@ -225,7 +264,7 @@ export function FileContextMenu({
               className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-secondary)]"
               aria-hidden="true"
             />
-            <span>Show in Explorer</span>
+            <span>{platformProfile.revealActionLabel}</span>
           </button>
         ) : null}
 

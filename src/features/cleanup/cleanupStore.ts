@@ -6,6 +6,8 @@ import {
 } from "../../services/ipc/cleanupApi";
 import type {
   CleanupBatchReport,
+  CleanupConfirmationOperation,
+  CleanupConfirmationSummary,
   CleanupOverviewSnapshot,
   CleanupPreviewSummary,
   PermanentDeleteReport,
@@ -16,12 +18,24 @@ import type {
 import type { GravityIpcError } from "../../types/ipc";
 import type { RunwayForecast } from "../../types/runway";
 
+let defaultCleanupService: CleanupService = tauriCleanupApi;
+
+export function setCleanupServiceForTests(
+  service: CleanupService | null,
+): void {
+  defaultCleanupService = service ?? tauriCleanupApi;
+}
+
 export interface CleanupStoreState {
   overview: CleanupOverviewSnapshot | null;
   runwayByVolume: Record<string, RunwayForecast | undefined>;
   preview: CleanupPreviewSummary | null;
   previewByVolume: Record<string, CleanupPreviewSummary | undefined>;
   selectedCandidateIds: Record<string, boolean>;
+  activeModalKind: CleanupConfirmationOperation | null;
+  activeConfirmation: CleanupConfirmationSummary | null;
+  isPreparingConfirmation: boolean;
+  confirmSeq: number;
   lastBatchReport: CleanupBatchReport | null;
   lastDeleteReport: PermanentDeleteReport | null;
   pendingRestoreConflict: {
@@ -66,6 +80,12 @@ export interface CleanupStoreState {
   toggleCandidateSelection: (candidateId: string) => void;
   selectSafeTempCandidates: () => void;
   clearCandidateSelection: () => void;
+  openCleanupConfirmation: (
+    operation: CleanupConfirmationOperation,
+    volumeId: string | null,
+  ) => Promise<void>;
+  cancelCleanupConfirmation: (volumeId?: string | null) => void;
+  invalidateCleanupPreviewForScan: (volumeId?: string | null) => void;
   executeApprovedMove: (volumeId: string | null) => Promise<CleanupBatchReport | null>;
   executeApprovedDelete: (
     volumeId: string | null,
@@ -80,14 +100,19 @@ export interface CleanupStoreState {
 }
 
 export function createCleanupStore(
-  api: CleanupService = tauriCleanupApi,
+  customApi?: CleanupService,
 ): UseBoundStore<StoreApi<CleanupStoreState>> {
+  const getApi = (): CleanupService => customApi ?? defaultCleanupService;
   return create<CleanupStoreState>((set, get) => ({
     overview: null,
     runwayByVolume: {},
     preview: null,
     previewByVolume: {},
     selectedCandidateIds: {},
+    activeModalKind: null,
+    activeConfirmation: null,
+    isPreparingConfirmation: false,
+    confirmSeq: 0,
     lastBatchReport: null,
     lastDeleteReport: null,
     pendingRestoreConflict: null,
@@ -107,6 +132,16 @@ export function createCleanupStore(
     runwaySeqByVolume: {},
 
     syncActiveVolumePreview: (volumeId) => {
+      const prevSnapshot = get();
+      const switchedOut =
+        prevSnapshot.activeVolumeId !== null &&
+        prevSnapshot.activeVolumeId !== volumeId;
+      if (switchedOut) {
+        void getApi().revokeCleanupConfirmations?.({
+          confirmationId: prevSnapshot.activeConfirmation?.confirmationId ?? null,
+          volumeId: prevSnapshot.activeVolumeId,
+        });
+      }
       set((prev) => {
         const switchedVolume =
           prev.activeVolumeId !== null && prev.activeVolumeId !== volumeId;
@@ -115,11 +150,20 @@ export function createCleanupStore(
           (prev.scanningVolumeId !== null && prev.scanningVolumeId !== volumeId)
             ? prev.scanSeq + 1
             : prev.scanSeq;
+        const nextConfirmSeq = switchedVolume
+          ? prev.confirmSeq + 1
+          : prev.confirmSeq;
 
         if (volumeId === null) {
           return {
             activeVolumeId: null,
             scanSeq: nextScanSeq,
+            confirmSeq: nextConfirmSeq,
+            activeModalKind: switchedVolume ? null : prev.activeModalKind,
+            activeConfirmation: switchedVolume ? null : prev.activeConfirmation,
+            isPreparingConfirmation: switchedVolume
+              ? false
+              : prev.isPreparingConfirmation,
             isScanningDrive: switchedVolume ? false : prev.isScanningDrive,
             isPreviewing: switchedVolume ? false : prev.isPreviewing,
             preview: null,
@@ -137,6 +181,7 @@ export function createCleanupStore(
         if (
           prev.activeVolumeId === volumeId &&
           prev.scanSeq === nextScanSeq &&
+          prev.confirmSeq === nextConfirmSeq &&
           prev.preview?.previewId === stored?.previewId &&
           prev.preview === stored &&
           nextByVol === prev.previewByVolume
@@ -146,6 +191,12 @@ export function createCleanupStore(
         return {
           activeVolumeId: volumeId,
           scanSeq: nextScanSeq,
+          confirmSeq: nextConfirmSeq,
+          activeModalKind: switchedVolume ? null : prev.activeModalKind,
+          activeConfirmation: switchedVolume ? null : prev.activeConfirmation,
+          isPreparingConfirmation: switchedVolume
+            ? false
+            : prev.isPreparingConfirmation,
           isScanningDrive:
             prev.scanningVolumeId !== null && prev.scanningVolumeId !== volumeId
               ? false
@@ -164,6 +215,7 @@ export function createCleanupStore(
     },
 
     loadOverview: async (volumeId) => {
+      const api = getApi();
       const nextSeq = get().overviewSeq + 1;
       set((prev) => ({
         overviewSeq: nextSeq,
@@ -196,6 +248,7 @@ export function createCleanupStore(
     },
 
     loadRunwayForVolume: async (volumeId) => {
+      const api = getApi();
       const nextSeq = (get().runwaySeqByVolume[volumeId] ?? 0) + 1;
       set((prev) => ({
         runwaySeqByVolume: { ...prev.runwaySeqByVolume, [volumeId]: nextSeq },
@@ -214,7 +267,7 @@ export function createCleanupStore(
 
     browseFolderPath: async (title) => {
       try {
-        return await api.pickCleanupFolder(title);
+        return await getApi().pickCleanupFolder(title);
       } catch (err: unknown) {
         set({ error: normalizeIpcError(err) });
         return null;
@@ -222,7 +275,17 @@ export function createCleanupStore(
     },
 
     addScope: async (rootPath, volumeId) => {
-      set({ isMutatingScope: true, error: null, statusBanner: null });
+      const api = getApi();
+      set((prev) => ({
+        confirmSeq: prev.confirmSeq + 1,
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+        isMutatingScope: true,
+        error: null,
+        statusBanner: null,
+      }));
+      void api.revokeCleanupPreviewSession?.({ volumeId });
       try {
         const snap = await api.addCleanupScope(rootPath, volumeId);
         set({
@@ -241,7 +304,16 @@ export function createCleanupStore(
     },
 
     toggleScopeEnabled: async (scopeId, enabled, volumeId) => {
-      set({ isMutatingScope: true, error: null });
+      const api = getApi();
+      set((prev) => ({
+        confirmSeq: prev.confirmSeq + 1,
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+        isMutatingScope: true,
+        error: null,
+      }));
+      void api.revokeCleanupPreviewSession?.({ volumeId });
       try {
         const snap = await api.setCleanupScopeEnabled(
           scopeId,
@@ -261,7 +333,17 @@ export function createCleanupStore(
     },
 
     removeScope: async (scopeId, volumeId) => {
-      set({ isMutatingScope: true, error: null, statusBanner: null });
+      const api = getApi();
+      set((prev) => ({
+        confirmSeq: prev.confirmSeq + 1,
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+        isMutatingScope: true,
+        error: null,
+        statusBanner: null,
+      }));
+      void api.revokeCleanupPreviewSession?.({ volumeId });
       try {
         const snap = await api.removeCleanupScope(scopeId, volumeId);
         set((prev) => ({
@@ -287,7 +369,21 @@ export function createCleanupStore(
     },
 
     setQuarantineLocation: async (customPath, volumeId) => {
-      set({ isMutatingScope: true, error: null, statusBanner: null });
+      const api = getApi();
+      const prevConf = get().activeConfirmation;
+      set((prev) => ({
+        confirmSeq: prev.confirmSeq + 1,
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+        isMutatingScope: true,
+        error: null,
+        statusBanner: null,
+      }));
+      void api.revokeCleanupConfirmations?.({
+        confirmationId: prevConf?.confirmationId ?? null,
+        volumeId,
+      });
       try {
         const snap = await api.setCleanupQuarantineLocation(
           customPath,
@@ -309,7 +405,16 @@ export function createCleanupStore(
     },
 
     setStaleBuildDays: async (days, volumeId) => {
-      set({ isMutatingScope: true, error: null });
+      const api = getApi();
+      set((prev) => ({
+        confirmSeq: prev.confirmSeq + 1,
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+        isMutatingScope: true,
+        error: null,
+      }));
+      void api.revokeCleanupPreviewSession?.({ volumeId });
       try {
         const snap = await api.setCleanupStaleBuildDays(days, volumeId);
         set({
@@ -326,14 +431,24 @@ export function createCleanupStore(
     },
 
     runPreview: async (volumeId) => {
+      const api = getApi();
+      const prevConf = get().activeConfirmation;
       const nextScanSeq = get().scanSeq + 1;
-      set({
+      set((prev) => ({
         scanSeq: nextScanSeq,
+        confirmSeq: prev.confirmSeq + 1,
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
         isPreviewing: true,
         scanningVolumeId: volumeId,
         error: null,
         statusBanner: null,
         selectedCandidateIds: {},
+      }));
+      void api.revokeCleanupConfirmations?.({
+        confirmationId: prevConf?.confirmationId ?? null,
+        volumeId,
       });
       try {
         const summary = await api.previewCleanupCandidates(volumeId);
@@ -382,14 +497,24 @@ export function createCleanupStore(
     },
 
     runDriveScan: async (volumeId) => {
+      const api = getApi();
+      const prevConf = get().activeConfirmation;
       const nextScanSeq = get().scanSeq + 1;
-      set({
+      set((prev) => ({
         scanSeq: nextScanSeq,
+        confirmSeq: prev.confirmSeq + 1,
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
         isScanningDrive: true,
         scanningVolumeId: volumeId,
         error: null,
         statusBanner: null,
         selectedCandidateIds: {},
+      }));
+      void api.revokeCleanupConfirmations?.({
+        confirmationId: prevConf?.confirmationId ?? null,
+        volumeId,
       });
       try {
         const summary = await api.scanDriveCleanupCandidates(volumeId);
@@ -438,6 +563,18 @@ export function createCleanupStore(
     },
 
     cancelActiveOp: async () => {
+      const api = getApi();
+      const prevConf = get().activeConfirmation;
+      set((prev) => ({
+        confirmSeq: prev.confirmSeq + 1,
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+      }));
+      void api.revokeCleanupConfirmations?.({
+        confirmationId: prevConf?.confirmationId ?? null,
+        volumeId: get().activeVolumeId,
+      });
       try {
         await api.cancelCleanupOperation();
       } catch {
@@ -446,6 +583,8 @@ export function createCleanupStore(
     },
 
     toggleCandidateSelection: (candidateId) => {
+      const prevConf = get().activeConfirmation;
+      const activeVol = get().activeVolumeId ?? prevConf?.volumeId ?? null;
       set((prev) => {
         const next = { ...prev.selectedCandidateIds };
         if (next[candidateId]) {
@@ -453,7 +592,17 @@ export function createCleanupStore(
         } else {
           next[candidateId] = true;
         }
-        return { selectedCandidateIds: next };
+        return {
+          selectedCandidateIds: next,
+          confirmSeq: prev.confirmSeq + 1,
+          activeModalKind: null,
+          activeConfirmation: null,
+          isPreparingConfirmation: false,
+        };
+      });
+      void getApi().revokeCleanupConfirmations?.({
+        confirmationId: prevConf?.confirmationId ?? null,
+        volumeId: activeVol,
       });
     },
 
@@ -462,22 +611,174 @@ export function createCleanupStore(
       if (!curPreview) {
         return;
       }
+      const prevConf = get().activeConfirmation;
+      const activeVol =
+        get().activeVolumeId ?? curPreview.targetVolumeId ?? null;
       const next: Record<string, boolean> = { ...get().selectedCandidateIds };
       for (const cand of curPreview.candidates) {
         if (cand.safetyLevel === "safe_temp") {
           next[cand.candidateId] = true;
         }
       }
-      set({ selectedCandidateIds: next });
+      set((prev) => ({
+        selectedCandidateIds: next,
+        confirmSeq: prev.confirmSeq + 1,
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+      }));
+      void getApi().revokeCleanupConfirmations?.({
+        confirmationId: prevConf?.confirmationId ?? null,
+        volumeId: activeVol,
+      });
     },
 
     clearCandidateSelection: () => {
-      set({ selectedCandidateIds: {} });
+      const prevConf = get().activeConfirmation;
+      const activeVol = get().activeVolumeId ?? prevConf?.volumeId ?? null;
+      set((prev) => ({
+        selectedCandidateIds: {},
+        confirmSeq: prev.confirmSeq + 1,
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+      }));
+      void getApi().revokeCleanupConfirmations?.({
+        confirmationId: prevConf?.confirmationId ?? null,
+        volumeId: activeVol,
+      });
+    },
+
+    openCleanupConfirmation: async (operation, volumeId) => {
+      const api = getApi();
+      const curPreview = get().preview;
+      if (!curPreview || !curPreview.previewId) {
+        return;
+      }
+      const selectedIds = Object.keys(get().selectedCandidateIds).filter(
+        (id) => get().selectedCandidateIds[id],
+      );
+      if (selectedIds.length === 0) {
+        return;
+      }
+      const nextSeq = get().confirmSeq + 1;
+      set({
+        confirmSeq: nextSeq,
+        activeModalKind: operation,
+        activeConfirmation: null,
+        isPreparingConfirmation: true,
+        error: null,
+      });
+      try {
+        const summary = await api.prepareCleanupConfirmation(
+          curPreview.previewId,
+          operation,
+          selectedIds,
+        );
+        const curState = get();
+        const stillCurrent =
+          curState.confirmSeq === nextSeq &&
+          curState.activeModalKind === operation;
+        if (!stillCurrent) {
+          if (summary.confirmationId) {
+            void api.revokeCleanupConfirmations?.({
+              confirmationId: summary.confirmationId,
+              previewId: summary.previewId,
+              volumeId: summary.volumeId || volumeId,
+            });
+          }
+          return;
+        }
+        if (!summary.confirmationId) {
+          set({
+            activeModalKind: null,
+            activeConfirmation: null,
+            isPreparingConfirmation: false,
+          });
+          return;
+        }
+        set({
+          activeConfirmation: summary,
+          isPreparingConfirmation: false,
+        });
+      } catch (err: unknown) {
+        if (get().confirmSeq === nextSeq) {
+          set({
+            activeModalKind: null,
+            activeConfirmation: null,
+            isPreparingConfirmation: false,
+            error: normalizeIpcError(err),
+          });
+        }
+      }
+    },
+
+    cancelCleanupConfirmation: (volumeId) => {
+      const prevConf = get().activeConfirmation;
+      const hadPending =
+        prevConf !== null ||
+        get().activeModalKind !== null ||
+        get().isPreparingConfirmation;
+      const effVol =
+        volumeId ?? prevConf?.volumeId ?? get().activeVolumeId ?? null;
+      set((prev) => ({
+        confirmSeq: prev.confirmSeq + 1,
+        activeModalKind: null,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+      }));
+      if (hadPending) {
+        void getApi().revokeCleanupConfirmations?.({
+          confirmationId: prevConf?.confirmationId ?? null,
+          previewId: prevConf?.previewId ?? null,
+          volumeId: effVol,
+        });
+      }
+    },
+
+    invalidateCleanupPreviewForScan: (volumeId) => {
+      const api = getApi();
+      const prevConf = get().activeConfirmation;
+      const targetVol = volumeId ?? null;
+      set((prev) => {
+        const nextByVol = { ...prev.previewByVolume };
+        if (targetVol !== null) {
+          delete nextByVol[targetVol];
+        }
+        const clearActivePreview =
+          targetVol === null || prev.preview?.targetVolumeId === targetVol;
+        return {
+          confirmSeq: prev.confirmSeq + 1,
+          activeModalKind: null,
+          activeConfirmation: null,
+          isPreparingConfirmation: false,
+          preview: clearActivePreview ? null : prev.preview,
+          previewByVolume: targetVol === null ? {} : nextByVol,
+          selectedCandidateIds: clearActivePreview
+            ? {}
+            : prev.selectedCandidateIds,
+        };
+      });
+      void api.revokeCleanupConfirmations?.({
+        confirmationId: prevConf?.confirmationId ?? null,
+        volumeId: targetVol,
+      });
+      void api.revokeCleanupPreviewSession?.({
+        volumeId: targetVol,
+      });
     },
 
     executeApprovedMove: async (volumeId) => {
+      const api = getApi();
       const curPreview = get().preview;
-      if (!curPreview) {
+      const conf = get().activeConfirmation;
+      if (
+        !curPreview ||
+        !conf ||
+        !conf.confirmationId ||
+        conf.operation !== "quarantine_move" ||
+        conf.previewId !== curPreview.previewId
+      ) {
         return null;
       }
       const selectedIds = Object.keys(get().selectedCandidateIds).filter(
@@ -487,14 +788,24 @@ export function createCleanupStore(
         return null;
       }
 
-      set({ isMoving: true, error: null, statusBanner: null });
+      set((prev) => ({
+        confirmSeq: prev.confirmSeq + 1,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+        isMoving: true,
+        error: null,
+        statusBanner: null,
+      }));
       try {
         const report = await api.executeCleanupMove(
+          conf.confirmationId,
           curPreview.previewId,
           selectedIds,
         );
         const movedSet = new Set(
-          report.itemOutcomes.filter((o) => o.moved).map((o) => o.candidateId),
+          report.itemOutcomes
+            .filter((o) => o.moved || o.quarantineItemId !== null)
+            .map((o) => o.candidateId),
         );
         const snap = await api.getCleanupOverview(volumeId);
 
@@ -527,6 +838,7 @@ export function createCleanupStore(
           const pVid = updatedPreview?.targetVolumeId ?? volumeId;
           return {
             isMoving: false,
+            activeModalKind: null,
             overview: snap,
             lastBatchReport: report,
             selectedCandidateIds: nextSelected,
@@ -537,7 +849,7 @@ export function createCleanupStore(
                 : prev.previewByVolume,
             statusBanner: `Moved ${report.movedItemsCount} of ${report.requestedItemsCount} item(s) to Quarantine${
               report.skippedItemsCount > 0
-                ? ` (${report.skippedItemsCount} skipped during pre-move recheck)`
+                ? ` (${report.skippedItemsCount} skipped or flagged for recovery review)`
                 : ""
             }.`,
           };
@@ -546,6 +858,7 @@ export function createCleanupStore(
       } catch (err: unknown) {
         set({
           isMoving: false,
+          activeModalKind: null,
           error: normalizeIpcError(err),
         });
         return null;
@@ -553,8 +866,16 @@ export function createCleanupStore(
     },
 
     executeApprovedDelete: async (volumeId) => {
+      const api = getApi();
       const curPreview = get().preview;
-      if (!curPreview) {
+      const conf = get().activeConfirmation;
+      if (
+        !curPreview ||
+        !conf ||
+        !conf.confirmationId ||
+        conf.operation !== "permanent_delete" ||
+        conf.previewId !== curPreview.previewId
+      ) {
         return null;
       }
       const selectedIds = Object.keys(get().selectedCandidateIds).filter(
@@ -564,9 +885,17 @@ export function createCleanupStore(
         return null;
       }
 
-      set({ isDeleting: true, error: null, statusBanner: null });
+      set((prev) => ({
+        confirmSeq: prev.confirmSeq + 1,
+        activeConfirmation: null,
+        isPreparingConfirmation: false,
+        isDeleting: true,
+        error: null,
+        statusBanner: null,
+      }));
       try {
         const report = await api.executeCleanupDelete(
+          conf.confirmationId,
           curPreview.previewId,
           selectedIds,
         );
@@ -606,6 +935,7 @@ export function createCleanupStore(
           const pVid = updatedPreview?.targetVolumeId ?? volumeId;
           return {
             isDeleting: false,
+            activeModalKind: null,
             overview: snap,
             lastDeleteReport: report,
             selectedCandidateIds: nextSelected,
@@ -625,6 +955,7 @@ export function createCleanupStore(
       } catch (err: unknown) {
         set({
           isDeleting: false,
+          activeModalKind: null,
           error: normalizeIpcError(err),
         });
         return null;
@@ -632,6 +963,7 @@ export function createCleanupStore(
     },
 
     restoreItem: async (item, resolution, volumeId) => {
+      const api = getApi();
       set({
         restoringItemId: item.itemId,
         error: null,

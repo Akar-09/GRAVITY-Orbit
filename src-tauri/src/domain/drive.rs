@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::domain::platform::HostOsFamily;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StableIdKind {
@@ -71,17 +73,49 @@ pub enum UnavailableReason {
 
 impl UnavailableReason {
     pub const fn user_message(self) -> &'static str {
-        match self {
-            Self::MediaNotPresent => "No media is currently inserted in this removable drive.",
-            Self::AccessDenied => {
+        self.user_message_for_os(HostOsFamily::current())
+    }
+
+    pub const fn user_message_for_os(self, os_family: HostOsFamily) -> &'static str {
+        match (self, os_family) {
+            (Self::MediaNotPresent, _) => "No media is currently inserted in this removable drive.",
+            (Self::AccessDenied, HostOsFamily::Windows) => {
                 "Windows denied read access to this volume under current user permissions."
             }
-            Self::Locked => "This volume is encrypted or locked (for example, BitLocker).",
-            Self::Disconnected => "This volume was disconnected or unmounted.",
-            Self::UnreliableVolumeTotal => {
+            (Self::AccessDenied, HostOsFamily::Macos) => {
+                "macOS denied read access to this volume under current user permissions."
+            }
+            (Self::AccessDenied, HostOsFamily::Linux) => {
+                "Linux denied read access to this volume under current user permissions."
+            }
+            (Self::Locked, HostOsFamily::Windows) => {
+                "This volume is encrypted or locked (for example, BitLocker)."
+            }
+            (Self::Locked, HostOsFamily::Macos) => {
+                "This volume is encrypted or locked (for example, FileVault or APFS encryption)."
+            }
+            (Self::Locked, HostOsFamily::Linux) => {
+                "This volume is encrypted or locked (for example, LUKS / dm-crypt)."
+            }
+            (Self::Disconnected, _) => "This volume was disconnected or unmounted.",
+            (Self::UnreliableVolumeTotal, HostOsFamily::Windows) => {
                 "Windows could not provide a reliable volume-wide total capacity under standard user privileges (caller total is quota-limited or unverified)."
             }
-            Self::IoError => "Windows could not read capacity metadata from this volume.",
+            (Self::UnreliableVolumeTotal, HostOsFamily::Macos) => {
+                "macOS could not provide a reliable volume-wide total capacity for this mount."
+            }
+            (Self::UnreliableVolumeTotal, HostOsFamily::Linux) => {
+                "The filesystem did not report a reliable volume-wide total capacity."
+            }
+            (Self::IoError, HostOsFamily::Windows) => {
+                "Windows could not read capacity metadata from this volume."
+            }
+            (Self::IoError, HostOsFamily::Macos) => {
+                "macOS could not read capacity metadata from this volume."
+            }
+            (Self::IoError, HostOsFamily::Linux) => {
+                "Linux could not read capacity metadata from this volume."
+            }
         }
     }
 }
@@ -285,6 +319,45 @@ pub fn format_display_name(
     }
 }
 
+/// Formats a clear, unambiguous display name for POSIX/macOS volumes that carry mount paths
+/// rather than Windows drive letters.
+pub fn format_unix_volume_display_name(
+    label: Option<&str>,
+    mount_point: &str,
+    drive_type: DriveType,
+    os_family: HostOsFamily,
+) -> String {
+    let clean_mount = if mount_point.trim() == "/" {
+        "/"
+    } else {
+        mount_point.trim().trim_end_matches('/')
+    };
+    let clean_label = label.map(str::trim).filter(|s| !s.is_empty());
+
+    match (clean_label, clean_mount) {
+        (Some(lbl), "/") => format!("{lbl} (/)"),
+        (None, "/") => match os_family {
+            HostOsFamily::Macos => "Macintosh HD (/)".to_string(),
+            _ => "System Root (/)".to_string(),
+        },
+        (Some(lbl), mnt) => format!("{lbl} ({mnt})"),
+        (None, "/home") => "Home (/home)".to_string(),
+        (None, mnt) => {
+            let leaf = mnt.rsplit('/').next().unwrap_or("");
+            if !leaf.is_empty()
+                && (mnt.starts_with("/Volumes/")
+                    || mnt.starts_with("/media/")
+                    || mnt.starts_with("/run/media/")
+                    || mnt.starts_with("/mnt/"))
+            {
+                format!("{leaf} ({mnt})")
+            } else {
+                format!("{} ({mnt})", drive_type.default_label())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeInfo {
@@ -304,6 +377,15 @@ pub struct VolumeInfo {
     pub unavailable_reason: Option<UnavailableReason>,
     pub status_message: Option<String>,
     pub observed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_note: Option<String>,
+    /// Per-volume case-sensitivity reported natively (`pathconf(_PC_CASE_SENSITIVE)` on macOS,
+    /// filesystem semantics on Linux, `false` on Windows). When `Some(true)` (including
+    /// case-sensitive APFS volumes on macOS), path keys preserve exact case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_case_sensitive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

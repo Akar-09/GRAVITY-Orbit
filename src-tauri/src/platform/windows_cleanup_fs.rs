@@ -14,13 +14,13 @@ use windows_sys::Win32::Foundation::{
     MAX_PATH,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileDispositionInfo, FileDispositionInfoEx, FindClose, FindExInfoBasic,
-    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetCompressedFileSizeW, GetDriveTypeW,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, GetVolumeInformationW,
-    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING,
-    WIN32_FIND_DATAW,
+    CreateFileW, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    GetCompressedFileSizeW, GetDriveTypeW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
@@ -39,7 +39,8 @@ use crate::domain::cleanup::normalize_win_path_key;
 use crate::domain::drive::normalize_volume_guid;
 use crate::domain::scan::align_to_cluster_bytes;
 use crate::platform::cleanup_fs::{
-    CleanupChildEntry, CleanupFsError, CleanupFsOps, CleanupNodeProbe, VerifiedRegularFileTarget,
+    CleanupChildEntry, CleanupFsError, CleanupFsOps, CleanupNodeProbe, ResolvedCanonicalPaths,
+    VerifiedMoveEntryKind, VerifiedMoveOutcome, VerifiedMoveTarget, VerifiedRegularFileTarget,
 };
 use crate::platform::windows_fs::{
     is_cloud_container_reparse_tag, is_name_surrogate_reparse_tag, to_extended_wide_path,
@@ -64,6 +65,7 @@ const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
 const WIN32_FILE_READ_DATA: u32 = 0x0000_0001;
 const WIN32_FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const WIN32_DELETE_ACCESS: u32 = 0x0001_0000;
+const WIN32_SYNCHRONIZE: u32 = 0x0010_0000;
 const WIN32_INVALID_FILE_SIZE: u32 = 0xFFFF_FFFF;
 const FILE_DISPOSITION_DELETE: u32 = 0x0000_0001;
 const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x0000_0002;
@@ -181,7 +183,9 @@ fn is_disallowed_reparse(attrs: u32, reparse_tag: u32) -> bool {
     !is_cloud_container_reparse_tag(reparse_tag)
 }
 
-fn inspect_find_single(path: &Path) -> Result<(u32, u32, u64, u64, u64), CleanupFsError> {
+fn inspect_find_single_with_name(
+    path: &Path,
+) -> Result<(OsString, u32, u32, u64, u64, u64), CleanupFsError> {
     let trimmed = PathBuf::from(
         path.as_os_str()
             .to_string_lossy()
@@ -192,8 +196,8 @@ fn inspect_find_single(path: &Path) -> Result<(u32, u32, u64, u64, u64), Cleanup
     }
     let wide = to_extended_wide_path(&trimmed, false);
     let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
-    // SAFETY: FindFirstFileExW probes directory entry metadata directly (including dwReserved0 reparse tag)
-    // without following junctions/symlinks or opening file data handles.
+    // SAFETY: FindFirstFileExW probes directory entry metadata directly (including dwReserved0 reparse tag
+    // and canonical long leaf cFileName) without following junctions/symlinks or opening file data handles.
     let handle = unsafe {
         FindFirstFileExW(
             wide.as_ptr(),
@@ -210,6 +214,7 @@ fn inspect_find_single(path: &Path) -> Result<(u32, u32, u64, u64, u64), Cleanup
     }
     let _guard = FindGuard(handle);
 
+    let canonical_leaf = decode_wide_nul(&data.cFileName);
     let attrs = data.dwFileAttributes;
     let reparse_tag = if (attrs & FILE_ATTR_REPARSE_POINT) != 0 {
         data.dwReserved0
@@ -219,22 +224,61 @@ fn inspect_find_single(path: &Path) -> Result<(u32, u32, u64, u64, u64), Cleanup
     let logical_bytes = (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
     let mtime = filetime_to_u64(data.ftLastWriteTime);
     let ctime = filetime_to_u64(data.ftCreationTime);
+    Ok((
+        canonical_leaf,
+        attrs,
+        reparse_tag,
+        logical_bytes,
+        mtime,
+        ctime,
+    ))
+}
+
+fn inspect_find_single(path: &Path) -> Result<(u32, u32, u64, u64, u64), CleanupFsError> {
+    let (_, attrs, reparse_tag, logical_bytes, mtime, ctime) = inspect_find_single_with_name(path)?;
     Ok((attrs, reparse_tag, logical_bytes, mtime, ctime))
 }
 
+fn strip_extended_dos_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| raw.into_owned());
+    PathBuf::from(stripped)
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub enum PostRenameFault {
+    PathQueryError(String),
+    UnexpectedResolvedPath(PathBuf),
+}
+
 #[derive(Debug, Default)]
-pub struct WindowsCleanupFs;
+pub struct WindowsCleanupFs {
+    #[cfg(test)]
+    injected_post_rename_fault: std::sync::Mutex<Option<PostRenameFault>>,
+}
 
 impl WindowsCleanupFs {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub fn inject_next_post_rename_fault(&self, fault: PostRenameFault) {
+        if let Ok(mut g) = self.injected_post_rename_fault.lock() {
+            *g = Some(fault);
+        }
     }
 
     fn query_handle_identity_and_share(
         path: &Path,
         is_dir: bool,
         check_exclusive: bool,
-    ) -> (Option<(u32, u64)>, u32, bool) {
+    ) -> (Option<(u64, u64)>, u32, bool) {
         let wide = to_extended_wide_path(path, false);
         let flags = if is_dir {
             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
@@ -265,7 +309,7 @@ impl WindowsCleanupFs {
             // SAFETY: Valid open metadata handle and stack-allocated BY_HANDLE_FILE_INFORMATION.
             if unsafe { GetFileInformationByHandle(shared_handle, &mut info) != 0 } {
                 let idx = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-                file_id = Some((info.dwVolumeSerialNumber, idx));
+                file_id = Some((u64::from(info.dwVolumeSerialNumber), idx));
                 links = info.nNumberOfLinks.max(1);
             }
         }
@@ -519,6 +563,109 @@ impl CleanupFsOps for WindowsCleanupFs {
         Ok(())
     }
 
+    fn resolve_canonical_path_within_mount(
+        &self,
+        path: &Path,
+        mount_root: &Path,
+    ) -> Result<ResolvedCanonicalPaths, CleanupFsError> {
+        let _err_mode = ThreadErrorModeGuard::suppress_critical_dialogs();
+        self.verify_no_reparse_ancestors(path, mount_root)?;
+
+        let mount_final_raw = Self::open_directory_final_dos_path(mount_root)?;
+        let mount_final = strip_extended_dos_prefix(&mount_final_raw);
+        let mount_final_str = mount_final.to_string_lossy();
+        let mount_final_trimmed = mount_final_str.trim_end_matches(['\\', '/']);
+        let mount_final_lower = mount_final_trimmed.to_ascii_lowercase();
+
+        // Try direct metadata handle first (expands all 8.3 segments along the entire path without
+        // reading content or hydrating cloud files).
+        let wide = to_extended_wide_path(path, false);
+        // SAFETY: `FILE_READ_ATTRIBUTES` + `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`
+        // opens a metadata-only handle without following leaf reparse points or touching data streams.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                WIN32_FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+
+        let target_final = if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+            let _guard = HandleGuard(handle);
+            let raw_final = Self::query_final_dos_path_by_handle(handle, path)?;
+            strip_extended_dos_prefix(&raw_final)
+        } else {
+            let code = unsafe { GetLastError() };
+            if !matches!(
+                code,
+                ERROR_SHARING_VIOLATION
+                    | ERROR_LOCK_VIOLATION
+                    | ERROR_ACCESS_DENIED
+                    | ERROR_PRIVILEGE_NOT_HELD
+            ) {
+                return Err(map_win32_err(code, path));
+            }
+            // Fallback for locked kernel/system files (e.g., `pagefile.sys`, `hiberfil.sys`, `SAM`):
+            // canonicalize the parent directory by handle and resolve the exact long leaf name via `FindFirstFileExW`.
+            let Some(parent) = path.parent() else {
+                return Err(map_win32_err(code, path));
+            };
+            let parent_final_raw = Self::open_directory_final_dos_path(parent)?;
+            let parent_final = strip_extended_dos_prefix(&parent_final_raw);
+            let (canonical_leaf, _, _, _, _, _) = inspect_find_single_with_name(path)?;
+            if canonical_leaf.is_empty() {
+                return Err(CleanupFsError::IdentityMismatch(format!(
+                    "Could not resolve canonical filename for '{}'.",
+                    path.display()
+                )));
+            }
+            parent_final.join(canonical_leaf)
+        };
+
+        let target_final_str = target_final.to_string_lossy();
+        let target_final_trimmed = target_final_str.trim_end_matches(['\\', '/']);
+        let target_final_lower = target_final_trimmed.to_ascii_lowercase();
+
+        if target_final_lower == mount_final_lower {
+            return Ok(ResolvedCanonicalPaths {
+                mount_anchored_path: mount_root.to_path_buf(),
+                host_final_path: target_final,
+            });
+        }
+
+        let expected_prefix = format!("{mount_final_lower}\\");
+        if !target_final_lower.starts_with(&expected_prefix) {
+            return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                "Canonical path '{}' resolved outside mount root '{}'.",
+                target_final.display(),
+                mount_root.display()
+            )));
+        }
+
+        let rel_canonical = &target_final_trimmed[expected_prefix.len()..];
+        let mut anchored = PathBuf::from(
+            mount_root
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_string(),
+        );
+        if anchored.to_string_lossy().ends_with(':') {
+            anchored = PathBuf::from(format!("{}\\", anchored.display()));
+        }
+        for seg in rel_canonical.split('\\').filter(|s| !s.is_empty()) {
+            anchored.push(seg);
+        }
+
+        Ok(ResolvedCanonicalPaths {
+            mount_anchored_path: anchored,
+            host_final_path: target_final,
+        })
+    }
+
     fn probe_entry(
         &self,
         path: &Path,
@@ -544,6 +691,8 @@ impl CleanupFsOps for WindowsCleanupFs {
                     file_id: None,
                     hardlink_count: 0,
                     is_in_use: false,
+                    owner_uid: None,
+                    is_immutable: false,
                 });
             }
             Err(err) => return Err(err),
@@ -586,6 +735,8 @@ impl CleanupFsOps for WindowsCleanupFs {
             file_id,
             hardlink_count,
             is_in_use,
+            owner_uid: None,
+            is_immutable: false,
         })
     }
 
@@ -637,13 +788,6 @@ impl CleanupFsOps for WindowsCleanupFs {
         };
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             let code = unsafe { GetLastError() };
-            // In NTFS `NtfsCommonCreate`, security descriptor / ACL checks (`ERROR_ACCESS_DENIED`)
-            // execute before `IoCheckShareAccess` (`ERROR_SHARING_VIOLATION`). A sharing violation
-            // means the current user passed Windows permission checks, while another process holds
-            // the file open without `FILE_SHARE_DELETE`.
-            if matches!(code, ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) {
-                return Ok(());
-            }
             return Err(map_win32_err(code, path));
         }
         let _guard = HandleGuard(handle);
@@ -745,7 +889,7 @@ impl CleanupFsOps for WindowsCleanupFs {
             return None;
         }
         let mut f = fs::File::open(file_path).ok()?;
-        let mut buf = vec![0u8; max_bytes.min(512)];
+        let mut buf = vec![0u8; max_bytes.min(65_536)];
         let n = f.read(&mut buf).ok()?;
         buf.truncate(n);
         String::from_utf8(buf).ok()
@@ -758,19 +902,445 @@ impl CleanupFsOps for WindowsCleanupFs {
         self.verify_no_reparse_ancestors(dir, stop_at_mount)
     }
 
-    fn atomic_move_same_volume(&self, src: &Path, dst: &Path) -> Result<(), CleanupFsError> {
+    fn move_verified_entry_same_volume(
+        &self,
+        src: &Path,
+        dst: &Path,
+        expected: &VerifiedMoveTarget,
+    ) -> Result<VerifiedMoveOutcome, CleanupFsError> {
         let _err_mode = ThreadErrorModeGuard::suppress_critical_dialogs();
-        let src_w = to_extended_wide_path(src, false);
-        let dst_w = to_extended_wide_path(dst, false);
 
-        // `dwFlags = 0` strictly forbids cross-volume copying AND forbids overwriting any existing target!
-        // SAFETY: Both paths are valid NUL-terminated extended-length UTF-16 buffers.
-        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) != 0 };
-        if !ok {
+        let Some(dst_parent) = dst.parent() else {
+            return Err(CleanupFsError::ProtectedOrUnsafe(
+                "Destination path has no parent directory.".into(),
+            ));
+        };
+        let Some(dst_leaf) = dst.file_name() else {
+            return Err(CleanupFsError::ProtectedOrUnsafe(
+                "Destination path has no leaf filename.".into(),
+            ));
+        };
+        if dst_leaf.is_empty() {
+            return Err(CleanupFsError::ProtectedOrUnsafe(
+                "Destination leaf filename cannot be empty.".into(),
+            ));
+        }
+        let dst_leaf_lossy = dst_leaf.to_string_lossy();
+        if dst_leaf_lossy == "."
+            || dst_leaf_lossy == ".."
+            || dst_leaf_lossy.contains(['\\', '/', ':'])
+            || dst_leaf_lossy.ends_with([' ', '.'])
+        {
+            return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                "Destination leaf filename '{}' contains disallowed separators, ADS stream syntax, or trailing dots/spaces.",
+                dst_leaf_lossy
+            )));
+        }
+
+        let src_key = normalize_win_path_key(src);
+        let dst_key = normalize_win_path_key(dst);
+        let dst_parent_key = normalize_win_path_key(dst_parent);
+        let mount_key = normalize_win_path_key(&expected.mount_root);
+        let mount_prefix = format!("{mount_key}\\");
+
+        if src_key == dst_key {
+            return Err(CleanupFsError::AlreadyExists);
+        }
+        if src_key == mount_key || !src_key.starts_with(&mount_prefix) {
+            return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                "Source '{}' is not strictly inside mount root '{}'.",
+                src.display(),
+                expected.mount_root.display()
+            )));
+        }
+        if dst_key == mount_key || !dst_key.starts_with(&mount_prefix) {
+            return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                "Destination '{}' is not strictly inside mount root '{}'.",
+                dst.display(),
+                expected.mount_root.display()
+            )));
+        }
+        if dst_parent_key != mount_key && !dst_parent_key.starts_with(&mount_prefix) {
+            return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                "Destination parent '{}' is outside mount root '{}'.",
+                dst_parent.display(),
+                expected.mount_root.display()
+            )));
+        }
+
+        // 1. Verify no ancestor between `expected.mount_root` and `src` or `dst` is a junction/symlink.
+        self.verify_no_reparse_ancestors(src, &expected.mount_root)?;
+        self.verify_no_reparse_ancestors(dst, &expected.mount_root)?;
+
+        // 2. Re-verify volume identity and strict containment under `expected.mount_root`.
+        let (src_vol_id, src_vol_mount) = self.resolve_volume_for_path(src)?;
+        let (dst_vol_id, dst_vol_mount) = self.resolve_volume_for_path(dst_parent)?;
+        let (exp_vol_id, exp_vol_mount) = self.resolve_volume_for_path(&expected.mount_root)?;
+        if src_vol_id != dst_vol_id
+            || normalize_win_path_key(&src_vol_mount) != normalize_win_path_key(&dst_vol_mount)
+        {
+            return Err(CleanupFsError::CrossVolumeNotAllowed);
+        }
+        if src_vol_id != expected.volume_id
+            || exp_vol_id != expected.volume_id
+            || normalize_win_path_key(&src_vol_mount) != normalize_win_path_key(&exp_vol_mount)
+        {
+            return Err(CleanupFsError::IdentityMismatch(format!(
+                "Volume identity changed before move (expected '{}', resolved '{}').",
+                expected.volume_id, src_vol_id
+            )));
+        }
+
+        // Canonicalize `mount_root`, `src`, and `dst_parent` beforehand so any 8.3 alias mismatch
+        // or directory substitution is caught when compared against the open kernel handles.
+        let mount_final_dos = Self::open_directory_final_dos_path(&expected.mount_root)?;
+        let canonical_src = self.resolve_canonical_path_within_mount(src, &expected.mount_root)?;
+        let canonical_src_key = normalize_win_path_key(&canonical_src.mount_anchored_path);
+        let Some(canonical_src_rel) = canonical_src_key.strip_prefix(&mount_prefix) else {
+            return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                "Canonical source '{}' escaped mount root '{}'.",
+                canonical_src.mount_anchored_path.display(),
+                expected.mount_root.display()
+            )));
+        };
+        let expected_src_final_key =
+            normalize_win_path_key(&mount_final_dos.join(canonical_src_rel));
+
+        let expected_dst_parent_final_key = if dst_parent_key == mount_key {
+            normalize_win_path_key(&mount_final_dos)
+        } else {
+            let canonical_dst_parent =
+                self.resolve_canonical_path_within_mount(dst_parent, &expected.mount_root)?;
+            let canonical_dst_parent_key =
+                normalize_win_path_key(&canonical_dst_parent.mount_anchored_path);
+            let Some(canonical_dst_parent_rel) =
+                canonical_dst_parent_key.strip_prefix(&mount_prefix)
+            else {
+                return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                    "Canonical destination parent '{}' escaped mount root '{}'.",
+                    canonical_dst_parent.mount_anchored_path.display(),
+                    expected.mount_root.display()
+                )));
+            };
+            normalize_win_path_key(&mount_final_dos.join(canonical_dst_parent_rel))
+        };
+
+        // 3. Pre-check directory entry flags without opening file data streams.
+        let (find_attrs, find_reparse_tag, _, _, _) = inspect_find_single(src)?;
+        if is_disallowed_reparse(find_attrs, find_reparse_tag)
+            || (find_attrs & FILE_ATTR_REPARSE_POINT) != 0
+        {
+            return Err(CleanupFsError::ReparsePointDetected(
+                src.display().to_string(),
+            ));
+        }
+        if (find_attrs & CLOUD_RECALL_MASK) != 0 {
+            return Err(CleanupFsError::ProtectedOrUnsafe(
+                "Cloud-recall placeholder item cannot be moved.".into(),
+            ));
+        }
+        if (find_attrs & FILE_ATTR_SYSTEM) != 0 {
+            return Err(CleanupFsError::ProtectedOrUnsafe(
+                "System-attributed item cannot be moved.".into(),
+            ));
+        }
+        if (find_attrs & FILE_ATTR_READONLY) != 0 {
+            return Err(CleanupFsError::AccessDenied(format!(
+                "'{}' is marked read-only in Windows.",
+                src.display()
+            )));
+        }
+
+        let expect_dir = matches!(expected.kind, VerifiedMoveEntryKind::Directory { .. });
+        let found_dir = (find_attrs & FILE_ATTR_DIRECTORY) != 0;
+        if found_dir != expect_dir {
+            return Err(CleanupFsError::IdentityMismatch(
+                "Source entry kind changed between regular file and directory before move.".into(),
+            ));
+        }
+
+        // 4. Open ONE exclusive Win32 handle to `src` (`dwShareMode = 0`, `FILE_FLAG_OPEN_REPARSE_POINT`).
+        //    Binds the exact kernel file/directory object throughout identity verification AND rename!
+        let src_wide = to_extended_wide_path(src, false);
+        let src_open_flags = if expect_dir {
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+        // SAFETY: `src_wide` is a valid NUL-terminated extended-length UTF-16 path.
+        let src_handle = unsafe {
+            CreateFileW(
+                src_wide.as_ptr(),
+                WIN32_DELETE_ACCESS | WIN32_FILE_READ_ATTRIBUTES | WIN32_SYNCHRONIZE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                src_open_flags,
+                null_mut(),
+            )
+        };
+        if src_handle == INVALID_HANDLE_VALUE || src_handle.is_null() {
             let code = unsafe { GetLastError() };
             return Err(map_win32_err(code, src));
         }
-        Ok(())
+        let _src_guard = HandleGuard(src_handle);
+
+        // 5. Inspect attributes, link count, size, timestamps, and `(volume_serial, file_index)`
+        //    directly on THAT open source handle before mutating anything.
+        let mut src_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `src_handle` is valid and `src_info` is stack-allocated.
+        if unsafe { GetFileInformationByHandle(src_handle, &mut src_info) == 0 } {
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_err(code, src));
+        }
+        if (src_info.dwFileAttributes & FILE_ATTR_REPARSE_POINT) != 0 {
+            return Err(CleanupFsError::ReparsePointDetected(
+                src.display().to_string(),
+            ));
+        }
+        if (src_info.dwFileAttributes & FILE_ATTR_READONLY) != 0 {
+            return Err(CleanupFsError::AccessDenied(
+                "Item attributes changed to read-only before move.".into(),
+            ));
+        }
+        if (src_info.dwFileAttributes & (FILE_ATTR_SYSTEM | CLOUD_RECALL_MASK)) != 0 {
+            return Err(CleanupFsError::ProtectedOrUnsafe(
+                "Item attributes changed to system or cloud-recall before move.".into(),
+            ));
+        }
+
+        let live_idx =
+            (u64::from(src_info.nFileIndexHigh) << 32) | u64::from(src_info.nFileIndexLow);
+        let live_file_id = (u64::from(src_info.dwVolumeSerialNumber), live_idx);
+        let live_size =
+            (u64::from(src_info.nFileSizeHigh) << 32) | u64::from(src_info.nFileSizeLow);
+        let live_mtime = filetime_to_u64(src_info.ftLastWriteTime);
+        let live_ctime = filetime_to_u64(src_info.ftCreationTime);
+
+        match expected.kind {
+            VerifiedMoveEntryKind::RegularFile {
+                logical_bytes,
+                modified_time_100ns,
+                creation_time_100ns,
+                file_id,
+                require_single_hardlink,
+            } => {
+                if (src_info.dwFileAttributes & FILE_ATTR_DIRECTORY) != 0 {
+                    return Err(CleanupFsError::IdentityMismatch(
+                        "Opened source handle resolved to a directory instead of the verified regular file."
+                            .into(),
+                    ));
+                }
+                if require_single_hardlink && src_info.nNumberOfLinks != 1 {
+                    return Err(CleanupFsError::MultipleHardLinks(src_info.nNumberOfLinks));
+                }
+                if live_file_id != file_id
+                    || live_size != logical_bytes
+                    || live_mtime != modified_time_100ns
+                    || live_ctime != creation_time_100ns
+                {
+                    return Err(CleanupFsError::IdentityMismatch(
+                        "Source file identity, size, or timestamps changed before move.".into(),
+                    ));
+                }
+            }
+            VerifiedMoveEntryKind::Directory {
+                root_creation_time_100ns,
+                root_file_id,
+            } => {
+                if (src_info.dwFileAttributes & FILE_ATTR_DIRECTORY) == 0 {
+                    return Err(CleanupFsError::IdentityMismatch(
+                        "Opened source handle resolved to a file instead of the verified directory."
+                            .into(),
+                    ));
+                }
+                if live_file_id != root_file_id || live_ctime != root_creation_time_100ns {
+                    return Err(CleanupFsError::IdentityMismatch(
+                        "Source directory identity or creation timestamp changed before move."
+                            .into(),
+                    ));
+                }
+            }
+        }
+
+        let actual_src_final_dos = Self::query_final_dos_path_by_handle(src_handle, src)?;
+        if normalize_win_path_key(&actual_src_final_dos) != expected_src_final_key {
+            return Err(CleanupFsError::IdentityMismatch(format!(
+                "Canonical source handle path '{}' no longer matches verified path '{}'.",
+                actual_src_final_dos.display(),
+                src.display()
+            )));
+        }
+
+        // 6. Open and pin `dst_parent` with `FILE_SHARE_READ | FILE_SHARE_WRITE` (omitting
+        //    `FILE_SHARE_DELETE`) so the destination parent cannot be deleted, renamed, or have
+        //    any ancestor directory renamed during `SetFileInformationByHandle` (note: Windows
+        //    NTFS requires `FILE_SHARE_WRITE` on `dst_parent_handle` for `FileRenameInfo` itself).
+        let dst_parent_wide = to_extended_wide_path(dst_parent, false);
+        // SAFETY: `dst_parent_wide` is a valid NUL-terminated extended-length UTF-16 path.
+        let dst_parent_handle = unsafe {
+            CreateFileW(
+                dst_parent_wide.as_ptr(),
+                WIN32_FILE_READ_DATA | WIN32_FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if dst_parent_handle == INVALID_HANDLE_VALUE || dst_parent_handle.is_null() {
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_err(code, dst_parent));
+        }
+        let _dst_parent_guard = HandleGuard(dst_parent_handle);
+
+        let mut dst_parent_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `dst_parent_handle` is valid and `dst_parent_info` is stack-allocated.
+        if unsafe { GetFileInformationByHandle(dst_parent_handle, &mut dst_parent_info) == 0 } {
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_err(code, dst_parent));
+        }
+        if (dst_parent_info.dwFileAttributes & FILE_ATTR_DIRECTORY) == 0 {
+            return Err(CleanupFsError::ProtectedOrUnsafe(
+                "Destination parent handle is not a directory.".into(),
+            ));
+        }
+        if (dst_parent_info.dwFileAttributes & FILE_ATTR_REPARSE_POINT) != 0 {
+            return Err(CleanupFsError::ReparsePointDetected(
+                dst_parent.display().to_string(),
+            ));
+        }
+        if dst_parent_info.dwVolumeSerialNumber != src_info.dwVolumeSerialNumber {
+            return Err(CleanupFsError::CrossVolumeNotAllowed);
+        }
+
+        let actual_dst_parent_final_dos =
+            Self::query_final_dos_path_by_handle(dst_parent_handle, dst_parent)?;
+        if normalize_win_path_key(&actual_dst_parent_final_dos) != expected_dst_parent_final_key {
+            return Err(CleanupFsError::IdentityMismatch(format!(
+                "Canonical destination parent handle path '{}' no longer matches verified parent '{}'.",
+                actual_dst_parent_final_dos.display(),
+                dst_parent.display()
+            )));
+        }
+        // Re-verify absence of reparse ancestors on the canonical destination chain WHILE
+        // `dst_parent_handle` is already pinned without `FILE_SHARE_DELETE`.
+        self.verify_no_reparse_ancestors(
+            &strip_extended_dos_prefix(&actual_dst_parent_final_dos),
+            &strip_extended_dos_prefix(&mount_final_dos),
+        )?;
+
+        // Pre-verify destination leaf does not exist as a reparse point or existing entry before kernel rename.
+        match inspect_find_single(dst) {
+            Ok(_) => return Err(CleanupFsError::AlreadyExists),
+            Err(CleanupFsError::NotFound) => {}
+            Err(other) => return Err(other),
+        }
+
+        // 7. Rename `src_handle` directly via `SetFileInformationByHandle(..., FileRenameInfo)` with
+        //    `FILE_RENAME_INFO.RootDirectory = NULL`, `ReplaceIfExists = FALSE` (0), and the
+        //    extended-length canonical absolute destination path derived from `dst_parent_handle`.
+        //    Never falls back to `MoveFileExW` or permanent deletion!
+        let resolved_dst_host_path =
+            strip_extended_dos_prefix(&actual_dst_parent_final_dos).join(dst_leaf);
+        let mut dst_wide = to_extended_wide_path(&resolved_dst_host_path, false);
+        if dst_wide.last() == Some(&0) {
+            dst_wide.pop();
+        }
+        if dst_wide.is_empty() {
+            return Err(CleanupFsError::Io(
+                "Encoded destination path for handle rename was empty.".into(),
+            ));
+        }
+        let name_byte_len = dst_wide
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                CleanupFsError::Io("Destination path length overflowed Win32 rename buffer.".into())
+            })?;
+
+        let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let total_bytes = (name_offset + (name_byte_len as usize) + std::mem::size_of::<u16>())
+            .max(std::mem::size_of::<FILE_RENAME_INFO>());
+        let words = total_bytes.div_ceil(std::mem::size_of::<u64>());
+        let mut aligned_buf = vec![0u64; words];
+
+        // SAFETY: `aligned_buf` is 8-byte aligned, zero-initialized (`ReplaceIfExists = FALSE / 0`,
+        // `RootDirectory = NULL`), and sized to hold `FILE_RENAME_INFO` through `FileName` + NUL.
+        unsafe {
+            let base_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+            let header_ptr = base_ptr.cast::<FILE_RENAME_INFO>();
+            (*header_ptr).RootDirectory = null_mut();
+            (*header_ptr).FileNameLength = name_byte_len;
+            let name_dst = base_ptr.add(name_offset).cast::<u16>();
+            std::ptr::copy_nonoverlapping(dst_wide.as_ptr(), name_dst, dst_wide.len());
+        }
+
+        // SAFETY: `src_handle` was opened with `WIN32_DELETE_ACCESS | WIN32_SYNCHRONIZE` and
+        // `aligned_buf` holds a valid `FILE_RENAME_INFO` with `ReplaceIfExists == FALSE`.
+        let rename_ok = unsafe {
+            SetFileInformationByHandle(
+                src_handle,
+                FileRenameInfo,
+                aligned_buf.as_ptr().cast(),
+                total_bytes as u32,
+            ) != 0
+        };
+        if !rename_ok {
+            let code = unsafe { GetLastError() };
+            let err_path = if matches!(code, ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS) {
+                dst
+            } else {
+                src
+            };
+            return Err(map_win32_err(code, err_path));
+        }
+
+        // 8. At this point `SetFileInformationByHandle` HAS ALREADY COMMITTED the rename in NTFS.
+        //    Any failure or unexpected path during post-rename handle verification MUST return
+        //    `Ok(VerifiedMoveOutcome::CommittedNeedsReconciliation)` rather than `Err(...)` so
+        //    callers preserve recovery records and never assume the source remained unmoved!
+        #[cfg(test)]
+        let injected_fault = self
+            .injected_post_rename_fault
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+
+        #[cfg(test)]
+        let post_path_result: Result<PathBuf, CleanupFsError> = match injected_fault {
+            Some(PostRenameFault::PathQueryError(msg)) => Err(CleanupFsError::Io(msg)),
+            Some(PostRenameFault::UnexpectedResolvedPath(fake_path)) => Ok(fake_path),
+            None => Self::query_final_dos_path_by_handle(src_handle, dst),
+        };
+        #[cfg(not(test))]
+        let post_path_result = Self::query_final_dos_path_by_handle(src_handle, dst);
+
+        let post_final_dos = match post_path_result {
+            Ok(path) => path,
+            Err(post_err) => {
+                return Ok(VerifiedMoveOutcome::CommittedNeedsReconciliation {
+                    warning: format!(
+                        "Post-rename handle path query failed after kernel rename committed: {post_err}"
+                    ),
+                });
+            }
+        };
+
+        let expected_post_key = normalize_win_path_key(&actual_dst_parent_final_dos.join(dst_leaf));
+        if normalize_win_path_key(&post_final_dos) != expected_post_key {
+            return Ok(VerifiedMoveOutcome::CommittedNeedsReconciliation {
+                warning: format!(
+                    "Post-rename handle path '{}' differed from expected destination '{}' after kernel rename committed.",
+                    post_final_dos.display(),
+                    dst.display()
+                ),
+            });
+        }
+
+        Ok(VerifiedMoveOutcome::CommittedVerified)
     }
 
     fn delete_verified_regular_file(
@@ -813,7 +1383,20 @@ impl CleanupFsOps for WindowsCleanupFs {
         }
 
         let mount_final_dos = Self::open_directory_final_dos_path(&expected.mount_root)?;
-        let expected_final_key = normalize_win_path_key(&mount_final_dos.join(rel_suffix));
+        // Canonicalize `path` beforehand so any 8.3 alias mismatch or directory substitution is rejected
+        // and compare `actual_final_dos` against the canonical resolved target inside `mount_root`.
+        let canonical_before_open =
+            self.resolve_canonical_path_within_mount(path, &expected.mount_root)?;
+        let canonical_rel_key = normalize_win_path_key(&canonical_before_open.mount_anchored_path);
+        let Some(canonical_rel_suffix) = canonical_rel_key.strip_prefix(&mount_prefix) else {
+            return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                "Canonical path '{}' escaped mount root '{}'.",
+                canonical_before_open.mount_anchored_path.display(),
+                expected.mount_root.display()
+            )));
+        };
+        let expected_final_key =
+            normalize_win_path_key(&mount_final_dos.join(canonical_rel_suffix));
 
         // 3. Pre-check directory entry flags without opening file data streams.
         let (find_attrs, find_reparse_tag, _, _, _) = inspect_find_single(path)?;
@@ -902,7 +1485,7 @@ impl CleanupFsOps for WindowsCleanupFs {
         }
 
         let live_idx = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        let live_file_id = (info.dwVolumeSerialNumber, live_idx);
+        let live_file_id = (u64::from(info.dwVolumeSerialNumber), live_idx);
         let live_size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
         let live_mtime = filetime_to_u64(info.ftLastWriteTime);
         let live_ctime = filetime_to_u64(info.ftCreationTime);
@@ -964,40 +1547,6 @@ impl CleanupFsOps for WindowsCleanupFs {
             return Err(map_win32_err(code, path));
         }
         Ok(())
-    }
-
-    fn cleanup_empty_quarantine_slot(&self, slot_dir: &Path) {
-        let Ok(slot_probe) = self.probe_entry(slot_dir, 4096, false) else {
-            return;
-        };
-        if !slot_probe.exists || !slot_probe.is_dir || slot_probe.is_name_surrogate_reparse {
-            return;
-        }
-
-        // Never delete `payload` or `payload.staging`; only clean up `manifest.json` when no payload exists.
-        let payload_exists = self
-            .probe_entry(&slot_dir.join("payload"), 4096, false)
-            .is_ok_and(|p| p.exists);
-        let staging_exists = self
-            .probe_entry(&slot_dir.join("payload.staging"), 4096, false)
-            .is_ok_and(|p| p.exists);
-        if payload_exists || staging_exists {
-            return;
-        }
-
-        let manifest_path = slot_dir.join("manifest.json");
-        if let Ok(m_probe) = self.probe_entry(&manifest_path, 4096, false) {
-            if m_probe.exists && !m_probe.is_dir && !m_probe.is_name_surrogate_reparse {
-                let _ = fs::remove_file(&manifest_path);
-            }
-        }
-
-        // Non-recursive `remove_dir`: fails harmlessly if anything else remains in `slot_dir`.
-        if fs::remove_dir(slot_dir).is_ok() {
-            if let Some(batch_dir) = slot_dir.parent() {
-                let _ = fs::remove_dir(batch_dir);
-            }
-        }
     }
 
     fn pick_folder_dialog(&self, title: &str) -> Option<PathBuf> {
@@ -1109,5 +1658,250 @@ impl CleanupFsOps for WindowsCleanupFs {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_verified_file_move_target(
+        fs_ops: &WindowsCleanupFs,
+        src: &Path,
+        mount_root: &Path,
+    ) -> VerifiedMoveTarget {
+        let (volume_id, _) = fs_ops
+            .resolve_volume_for_path(mount_root)
+            .expect("resolve volume_id for test mount_root");
+        let probe = fs_ops
+            .probe_entry(src, 4096, false)
+            .expect("probe source file");
+        assert!(probe.exists && !probe.is_dir);
+        VerifiedMoveTarget {
+            volume_id,
+            mount_root: mount_root.to_path_buf(),
+            kind: VerifiedMoveEntryKind::RegularFile {
+                file_id: probe.file_id.expect("NTFS file_id"),
+                logical_bytes: probe.logical_bytes,
+                modified_time_100ns: probe.modified_time_100ns,
+                creation_time_100ns: probe.creation_time_100ns,
+                require_single_hardlink: true,
+            },
+        }
+    }
+
+    #[test]
+    fn win32_handle_rename_verifies_destination_containment_parent_pinning_and_post_rename_fault_outcomes(
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mount_root = temp.path().join("MountSubtree");
+        let outside_root = temp.path().join("OutsideSubtree");
+        let src_dir = mount_root.join("Src");
+        let dst_chain_top = mount_root.join("VaultTop");
+        let dst_parent = dst_chain_top.join("SlotParent");
+        for d in [&src_dir, &dst_parent, &outside_root] {
+            fs::create_dir_all(d).expect("create test dir");
+        }
+
+        let fs_ops = WindowsCleanupFs::new();
+
+        // 1. Verify kernel-level guarantees while `dst_parent` is pinned with
+        //    `FILE_SHARE_READ | FILE_SHARE_WRITE` (omitting `FILE_SHARE_DELETE`), matching step 6
+        //    of `move_verified_entry_same_volume`:
+        //    - deleting `dst_parent` is blocked by the kernel
+        //    - renaming `dst_parent` is blocked by the kernel
+        //    - renaming an ancestor directory (`VaultTop`) above `dst_parent` is blocked by the kernel
+        //    - opening `dst_parent` with `DELETE` access is blocked with `ERROR_SHARING_VIOLATION`!
+        //    (Note: Windows NTFS requires `FILE_SHARE_WRITE` on `dst_parent_handle` for
+        //    `SetFileInformationByHandle(..., FileRenameInfo)` itself to add the directory entry.)
+        {
+            let dst_parent_wide = to_extended_wide_path(&dst_parent, false);
+            // SAFETY: Valid extended-length wide path to disposable test directory.
+            let pinned_handle = unsafe {
+                CreateFileW(
+                    dst_parent_wide.as_ptr(),
+                    WIN32_FILE_READ_DATA | WIN32_FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    null_mut(),
+                )
+            };
+            assert!(
+                pinned_handle != INVALID_HANDLE_VALUE && !pinned_handle.is_null(),
+                "pinning dst_parent must succeed"
+            );
+            let _pin_guard = HandleGuard(pinned_handle);
+
+            assert!(
+                fs::remove_dir(&dst_parent).is_err(),
+                "removing pinned dst_parent must be blocked"
+            );
+            assert!(
+                fs::rename(&dst_parent, dst_chain_top.join("RenamedSlot")).is_err(),
+                "renaming pinned dst_parent must be blocked"
+            );
+            assert!(
+                fs::rename(&dst_chain_top, mount_root.join("RenamedVaultTop")).is_err(),
+                "renaming ancestor above pinned dst_parent must be blocked"
+            );
+
+            // SAFETY: Attempt to open pinned `dst_parent` with `WIN32_DELETE_ACCESS`.
+            let delete_open = unsafe {
+                CreateFileW(
+                    dst_parent_wide.as_ptr(),
+                    WIN32_DELETE_ACCESS,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    null_mut(),
+                )
+            };
+            let delete_open_err = unsafe { GetLastError() };
+            assert_eq!(
+                delete_open, INVALID_HANDLE_VALUE,
+                "opening pinned dst_parent with DELETE access must fail"
+            );
+            assert_eq!(
+                delete_open_err, ERROR_SHARING_VIOLATION,
+                "expected ERROR_SHARING_VIOLATION when opening pinned dst_parent with DELETE"
+            );
+        }
+
+        // 2. Destination containment & leaf hygiene checks reject unsafe targets BEFORE mutation:
+        let f_containment = src_dir.join("containment.tmp");
+        fs::write(&f_containment, b"CONTAINMENT-PAYLOAD").unwrap();
+        let target_containment =
+            build_verified_file_move_target(&fs_ops, &f_containment, &mount_root);
+
+        // Destination outside `mount_root`
+        assert!(matches!(
+            fs_ops.move_verified_entry_same_volume(
+                &f_containment,
+                &outside_root.join("escaped.tmp"),
+                &target_containment
+            ),
+            Err(CleanupFsError::ProtectedOrUnsafe(_) | CleanupFsError::IdentityMismatch(_))
+        ));
+        // Alternate Data Stream (`:stream`) or traversal leaf
+        assert!(matches!(
+            fs_ops.move_verified_entry_same_volume(
+                &f_containment,
+                &dst_parent.join("payload:ads"),
+                &target_containment
+            ),
+            Err(CleanupFsError::ProtectedOrUnsafe(_))
+        ));
+        // Destination collision (`ReplaceIfExists = FALSE`) preserves BOTH files untouched
+        let existing_dst = dst_parent.join("occupied.tmp");
+        fs::write(&existing_dst, b"EXISTING-DST").unwrap();
+        assert!(matches!(
+            fs_ops.move_verified_entry_same_volume(
+                &f_containment,
+                &existing_dst,
+                &target_containment
+            ),
+            Err(CleanupFsError::AlreadyExists)
+        ));
+        assert_eq!(fs::read(&f_containment).unwrap(), b"CONTAINMENT-PAYLOAD");
+        assert_eq!(fs::read(&existing_dst).unwrap(), b"EXISTING-DST");
+
+        // 3. Normal verified move returns `CommittedVerified` and preserves exact NTFS `file_id`:
+        let orig_fid = fs_ops
+            .probe_entry(&f_containment, 4096, false)
+            .unwrap()
+            .file_id
+            .unwrap();
+        let clean_dst = dst_parent.join("moved_clean.tmp");
+        let outcome = fs_ops
+            .move_verified_entry_same_volume(&f_containment, &clean_dst, &target_containment)
+            .expect("clean handle move");
+        assert_eq!(outcome, VerifiedMoveOutcome::CommittedVerified);
+        assert!(!f_containment.exists());
+        assert_eq!(fs::read(&clean_dst).unwrap(), b"CONTAINMENT-PAYLOAD");
+        assert_eq!(
+            fs_ops.probe_entry(&clean_dst, 4096, false).unwrap().file_id,
+            Some(orig_fid)
+        );
+
+        // 4. Post-rename faults (`PathQueryError` and `UnexpectedResolvedPath`) fire AFTER the actual
+        //    Win32 `SetFileInformationByHandle` rename commits, returning `CommittedNeedsReconciliation`
+        //    while moving the real NTFS file object intact:
+        let f_fault1 = src_dir.join("post_fault_1.tmp");
+        fs::write(&f_fault1, b"POST-RENAME-FAULT-1").unwrap();
+        let fid1 = fs_ops
+            .probe_entry(&f_fault1, 4096, false)
+            .unwrap()
+            .file_id
+            .unwrap();
+        let t_fault1 = build_verified_file_move_target(&fs_ops, &f_fault1, &mount_root);
+        let dst_fault1 = dst_parent.join("moved_fault_1.tmp");
+        fs_ops.inject_next_post_rename_fault(PostRenameFault::PathQueryError(
+            "simulated GetFinalPathNameByHandleW error after kernel rename".into(),
+        ));
+        let out1 = fs_ops
+            .move_verified_entry_same_volume(&f_fault1, &dst_fault1, &t_fault1)
+            .expect("post-rename PathQueryError returns Ok(CommittedNeedsReconciliation)");
+        assert!(matches!(
+            out1,
+            VerifiedMoveOutcome::CommittedNeedsReconciliation { .. }
+        ));
+        assert!(!f_fault1.exists());
+        assert_eq!(fs::read(&dst_fault1).unwrap(), b"POST-RENAME-FAULT-1");
+        assert_eq!(
+            fs_ops
+                .probe_entry(&dst_fault1, 4096, false)
+                .unwrap()
+                .file_id,
+            Some(fid1)
+        );
+
+        let f_fault2 = src_dir.join("post_fault_2.tmp");
+        fs::write(&f_fault2, b"POST-RENAME-FAULT-2").unwrap();
+        let fid2 = fs_ops
+            .probe_entry(&f_fault2, 4096, false)
+            .unwrap()
+            .file_id
+            .unwrap();
+        let t_fault2 = build_verified_file_move_target(&fs_ops, &f_fault2, &mount_root);
+        let dst_fault2 = dst_parent.join("moved_fault_2.tmp");
+        fs_ops.inject_next_post_rename_fault(PostRenameFault::UnexpectedResolvedPath(
+            dst_parent.join("unexpected_name.tmp"),
+        ));
+        let out2 = fs_ops
+            .move_verified_entry_same_volume(&f_fault2, &dst_fault2, &t_fault2)
+            .expect("post-rename UnexpectedResolvedPath returns Ok(CommittedNeedsReconciliation)");
+        assert!(matches!(
+            out2,
+            VerifiedMoveOutcome::CommittedNeedsReconciliation { .. }
+        ));
+        assert!(!f_fault2.exists());
+        assert_eq!(fs::read(&dst_fault2).unwrap(), b"POST-RENAME-FAULT-2");
+        assert_eq!(
+            fs_ops
+                .probe_entry(&dst_fault2, 4096, false)
+                .unwrap()
+                .file_id,
+            Some(fid2)
+        );
+
+        // 5. `cleanup_empty_quarantine_slot` preserves `manifest.json` whenever `payload` or
+        //    `payload.staging` exists, and only cleans up when positively confirmed empty:
+        let slot = dst_parent.join("slot-check");
+        fs::create_dir_all(&slot).unwrap();
+        let manifest = slot.join("manifest.json");
+        let payload = slot.join("payload");
+        fs::write(&manifest, b"{\"item_id\":\"q1\"}").unwrap();
+        fs::write(&payload, b"PAYLOAD-DATA").unwrap();
+        fs_ops.cleanup_empty_quarantine_slot(&slot);
+        assert!(manifest.exists());
+        assert!(payload.exists());
+
+        fs::remove_file(&payload).unwrap();
+        fs_ops.cleanup_empty_quarantine_slot(&slot);
+        assert!(!manifest.exists());
+        assert!(!slot.exists());
     }
 }

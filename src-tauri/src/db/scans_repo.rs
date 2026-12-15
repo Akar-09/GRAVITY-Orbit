@@ -296,6 +296,9 @@ mod tests {
             unavailable_reason: None,
             status_message: None,
             observed_at: "2026-12-04T03:20:00.000Z".to_string(),
+            container_id: None,
+            capacity_note: None,
+            is_case_sensitive: None,
         };
         volumes_repo::upsert_volumes(conn, std::slice::from_ref(&vol)).expect("seed volume");
     }

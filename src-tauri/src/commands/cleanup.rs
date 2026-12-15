@@ -3,7 +3,8 @@
 use tauri::State;
 
 use crate::domain::cleanup::{
-    CleanupBatchReport, CleanupOverviewSnapshot, CleanupPreviewSummary,
+    BatchSafetyInspectionResponse, CleanupBatchReport, CleanupConfirmationOperation,
+    CleanupConfirmationSummary, CleanupOverviewSnapshot, CleanupPreviewSummary,
     ManualDeleteInspectionSummary, PermanentDeleteReport, RestoreItemResponse,
     RestoreResolutionStrategy,
 };
@@ -173,15 +174,50 @@ pub async fn cancel_cleanup_operation(state: State<'_, AppState>) -> AppResult<b
 }
 
 #[tauri::command]
+pub async fn prepare_cleanup_confirmation(
+    state: State<'_, AppState>,
+    preview_id: String,
+    operation: CleanupConfirmationOperation,
+    candidate_ids: Vec<String>,
+) -> AppResult<CleanupConfirmationSummary> {
+    let app = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        app.cleanup
+            .prepare_cleanup_confirmation(preview_id.trim(), operation, &candidate_ids)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Prepare cleanup confirmation worker failure: {e}")))?
+}
+
+#[tauri::command]
+pub async fn revoke_cleanup_confirmations(
+    state: State<'_, AppState>,
+    confirmation_id: Option<String>,
+    preview_id: Option<String>,
+    volume_id: Option<String>,
+) -> AppResult<usize> {
+    let cid = normalize_opt_str(confirmation_id);
+    let pid = normalize_opt_str(preview_id);
+    let vid = normalize_opt_str(volume_id);
+    Ok(state
+        .cleanup
+        .revoke_cleanup_confirmations(cid.as_deref(), pid.as_deref(), vid.as_deref()))
+}
+
+#[tauri::command]
 pub async fn execute_cleanup_delete(
     state: State<'_, AppState>,
+    confirmation_id: String,
     preview_id: String,
     candidate_ids: Vec<String>,
 ) -> AppResult<PermanentDeleteReport> {
     let app = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        app.cleanup
-            .execute_permanent_delete(preview_id.trim(), &candidate_ids)
+        app.cleanup.execute_permanent_delete(
+            confirmation_id.trim(),
+            preview_id.trim(),
+            &candidate_ids,
+        )
     })
     .await
     .map_err(|e| AppError::Internal(format!("Cleanup permanent delete worker failure: {e}")))?
@@ -190,13 +226,17 @@ pub async fn execute_cleanup_delete(
 #[tauri::command]
 pub async fn execute_cleanup_move(
     state: State<'_, AppState>,
+    confirmation_id: String,
     preview_id: String,
     candidate_ids: Vec<String>,
 ) -> AppResult<CleanupBatchReport> {
     let app = state.inner().clone();
-    tokio::task::spawn_blocking(move || app.cleanup.execute_move(preview_id.trim(), &candidate_ids))
-        .await
-        .map_err(|e| AppError::Internal(format!("Cleanup move worker failure: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        app.cleanup
+            .execute_move(confirmation_id.trim(), preview_id.trim(), &candidate_ids)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Cleanup move worker failure: {e}")))?
 }
 
 #[tauri::command]
@@ -209,6 +249,18 @@ pub async fn restore_quarantine_item(
     tokio::task::spawn_blocking(move || app.cleanup.restore_item(item_id.trim(), resolution))
         .await
         .map_err(|e| AppError::Internal(format!("Quarantine restore worker failure: {e}")))?
+}
+
+#[tauri::command]
+pub async fn inspect_files_safety(
+    state: State<'_, AppState>,
+    volume_id: String,
+    paths: Vec<String>,
+) -> AppResult<BatchSafetyInspectionResponse> {
+    let app = state.inner().clone();
+    tokio::task::spawn_blocking(move || app.cleanup.inspect_files_safety(volume_id.trim(), &paths))
+        .await
+        .map_err(|e| AppError::Internal(format!("File safety inspection worker failure: {e}")))?
 }
 
 #[tauri::command]
@@ -235,4 +287,63 @@ pub async fn execute_manual_delete(
     tokio::task::spawn_blocking(move || app.cleanup.execute_manual_delete(session_id.trim()))
         .await
         .map_err(|e| AppError::Internal(format!("Manual permanent delete worker failure: {e}")))?
+}
+
+#[tauri::command]
+pub async fn revoke_manual_delete_sessions(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    volume_id: Option<String>,
+) -> AppResult<usize> {
+    let sid = normalize_opt_str(session_id);
+    let vid = normalize_opt_str(volume_id);
+    Ok(state
+        .cleanup
+        .revoke_manual_sessions(sid.as_deref(), vid.as_deref()))
+}
+
+#[tauri::command]
+pub async fn revoke_cleanup_preview_session(
+    state: State<'_, AppState>,
+    preview_id: Option<String>,
+    volume_id: Option<String>,
+) -> AppResult<bool> {
+    let pid = normalize_opt_str(preview_id);
+    let vid = normalize_opt_str(volume_id);
+    Ok(state
+        .cleanup
+        .revoke_preview_session(pid.as_deref(), vid.as_deref()))
+}
+
+#[tauri::command]
+pub async fn add_verified_personal_root(
+    state: State<'_, AppState>,
+    root_path: String,
+    selected_volume_id: Option<String>,
+) -> AppResult<CleanupOverviewSnapshot> {
+    let app = state.inner().clone();
+    let sel_vid = normalize_opt_str(selected_volume_id);
+    tokio::task::spawn_blocking(move || {
+        let added = app.cleanup.add_verified_personal_root(&root_path)?;
+        let effective_vid = sel_vid.as_deref().or(Some(added.volume_id.as_str()));
+        app.cleanup.get_overview(effective_vid)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Add verified personal root worker failure: {e}")))?
+}
+
+#[tauri::command]
+pub async fn remove_verified_personal_root(
+    state: State<'_, AppState>,
+    root_id: String,
+    selected_volume_id: Option<String>,
+) -> AppResult<CleanupOverviewSnapshot> {
+    let app = state.inner().clone();
+    let sel_vid = normalize_opt_str(selected_volume_id);
+    tokio::task::spawn_blocking(move || {
+        app.cleanup.remove_verified_personal_root(root_id.trim())?;
+        app.cleanup.get_overview(sel_vid.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Remove verified personal root worker failure: {e}")))?
 }

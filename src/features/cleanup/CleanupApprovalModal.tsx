@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { Archive, ShieldCheck, X } from "lucide-react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
@@ -15,6 +15,8 @@ export interface CleanupApprovalModalProps {
   readonly quarantineVault: QuarantineVaultStatus;
   readonly unitSystem: UnitSystem;
   readonly isMoving: boolean;
+  readonly isPreparing?: boolean;
+  readonly canConfirm?: boolean;
   readonly onCancel: () => void;
   readonly onConfirmMove: () => void;
 }
@@ -25,20 +27,32 @@ export function CleanupApprovalModal({
   quarantineVault,
   unitSystem,
   isMoving,
+  isPreparing = false,
+  canConfirm = true,
   onCancel,
   onConfirmMove,
 }: CleanupApprovalModalProps) {
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      cancelBtnRef.current?.focus();
+    }
+  }, [open]);
+
   useEffect(() => {
     if (!open) {
       return;
     }
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape" && !isMoving) {
+        ev.preventDefault();
+        ev.stopPropagation();
         onCancel();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [open, isMoving, onCancel]);
 
   if (!open || selectedCandidates.length === 0) {
@@ -150,18 +164,25 @@ export function CleanupApprovalModal({
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button variant="secondary" onClick={onCancel} disabled={isMoving}>
+          <Button
+            ref={cancelBtnRef}
+            variant="secondary"
+            onClick={onCancel}
+            disabled={isMoving}
+          >
             Cancel
           </Button>
           <Button
             variant="primary"
             onClick={onConfirmMove}
-            disabled={isMoving || !sameVolume}
+            disabled={isMoving || !sameVolume || isPreparing || !canConfirm}
             icon={<Archive className="h-3.5 w-3.5" aria-hidden="true" />}
           >
             {isMoving
               ? "Rechecking & Moving…"
-              : `Confirm Move (${selectedCandidates.length})`}
+              : isPreparing
+                ? "Verifying…"
+                : `Confirm Move (${selectedCandidates.length})`}
           </Button>
         </div>
       </div>

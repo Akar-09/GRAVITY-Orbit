@@ -116,6 +116,9 @@ impl std::fmt::Display for AiProviderError {
 /// Safe cross-platform secret vault for storing an optional user-supplied AI API key
 /// without persisting plaintext secrets in `gravity.db` or logs.
 pub trait SecretStore: Send + Sync {
+    fn is_available(&self) -> bool {
+        true
+    }
     fn save_secret(&self, raw_secret: &str) -> Result<(), String>;
     fn load_secret(&self) -> Result<Option<String>, String>;
     fn clear_secret(&self) -> Result<(), String>;
@@ -360,6 +363,9 @@ pub fn extract_provider_completion_text(
 pub struct UnsupportedSecretStore;
 
 impl SecretStore for UnsupportedSecretStore {
+    fn is_available(&self) -> bool {
+        false
+    }
     fn save_secret(&self, _raw_secret: &str) -> Result<(), String> {
         Err("OS secret storage is unavailable on this platform.".into())
     }

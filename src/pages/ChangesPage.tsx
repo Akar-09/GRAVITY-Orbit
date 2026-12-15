@@ -25,6 +25,7 @@ import {
   formatSignedBytesCompact,
 } from "../services/format/bytes";
 import { formatShortDateRange } from "../services/format/time";
+import { extractFirstRelativeSegment } from "../services/platform/platform";
 import type { SaveSnapshotRequest } from "../types/detective";
 import type {
   HistoryRange,
@@ -322,11 +323,8 @@ export function ChangesPage({
     return "Not enough readings yet";
   }, [comparison, observations, unitSystem]);
 
-  const extractRootFolderName = (relativePath: string): string => {
-    const clean = relativePath.replace(/\//g, "\\").replace(/^\\+/, "");
-    const firstSeg = clean.split("\\")[0];
-    return firstSeg && firstSeg.length > 0 ? firstSeg : relativePath;
-  };
+  const extractRootFolderName = (relativePath: string): string =>
+    extractFirstRelativeSegment(relativePath);
 
   const selectedMonitoredEntry =
     selectedVolume !== null

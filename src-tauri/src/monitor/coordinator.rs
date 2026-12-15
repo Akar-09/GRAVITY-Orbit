@@ -78,6 +78,10 @@ impl MonitorCoordinator {
             .unwrap_or_else(|_| Arc::new(NoopTrayBridge))
     }
 
+    pub fn is_tray_available(&self) -> bool {
+        self.tray_bridge().is_tray_available()
+    }
+
     fn emit_json(&self, event_name: &str, payload: serde_json::Value) {
         let emitter = self.event_emitter.lock().ok().and_then(|g| g.clone());
         if let Some(cb) = emitter {

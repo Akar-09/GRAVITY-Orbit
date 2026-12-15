@@ -2,23 +2,27 @@ use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, VecDeque};
 use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 
+use crate::cleanup::safety_policy::{classify_scanned_tree_path, SafetyPolicyContext};
 use crate::domain::error::{AppError, AppResult};
 use crate::domain::explorer::{
     BreadcrumbSegment, CategoryBreakdownItem, ExplorerItemKind, ExplorerItemRow,
     ExplorerListingRequest, ExplorerListingResponse, ExplorerSortField, LargestFileItem,
-    LargestFilesRequest, LargestFilesResponse, SortDirection, TreemapTile,
+    LargestFilesRequest, LargestFilesResponse, LargestFilesScope, ScannedFileGroup,
+    ScannedSafetyHint, SortDirection, TreemapTile,
 };
 use crate::domain::file_category::{
     classify_file_name, extract_lowercase_extension, CategoryStats, FileCategory,
     ALL_FILE_CATEGORIES, FILE_CATEGORY_COUNT,
 };
 use crate::domain::scan::{RootEntryKind, RootEntrySummary, SkipReason};
+use crate::platform::SafetyEnvironmentSnapshot;
 
 pub const MAX_DIRECT_FILES_PER_DIR: usize = 200;
 pub const MAX_SKIPPED_CHILDREN_PER_DIR: usize = 32;
@@ -550,16 +554,27 @@ impl ScanTreeIndex {
 
         chain.reverse();
 
-        let mut full_path = self.mount_point.clone();
-        if !full_path.ends_with('\\') && !full_path.ends_with('/') {
-            full_path.push('\\');
-        }
+        let is_posix = crate::domain::platform::is_posix_rooted_str(&self.mount_point);
+        let sep = if is_posix { '/' } else { '\\' };
+        let mut full_path = if is_posix {
+            if self.mount_point == "/" {
+                "/".to_string()
+            } else {
+                self.mount_point.trim_end_matches('/').to_string()
+            }
+        } else {
+            let mut m = self.mount_point.clone();
+            if !m.ends_with('\\') && !m.ends_with('/') {
+                m.push('\\');
+            }
+            m
+        };
         for (idx, seg) in chain.iter().enumerate() {
             if idx == 0 {
                 continue;
             }
-            if idx > 1 {
-                full_path.push('\\');
+            if !full_path.ends_with(sep) {
+                full_path.push(sep);
             }
             full_path.push_str(&seg.name);
         }
@@ -567,9 +582,43 @@ impl ScanTreeIndex {
         (chain, full_path)
     }
 
+    pub fn tree_has_windows_root_dir(&self) -> bool {
+        let Some(root) = self.dirs.first() else {
+            return false;
+        };
+        root.child_dir_ids.iter().any(|&cid| {
+            self.dirs
+                .get(cid as usize)
+                .is_some_and(|d| !d.vanished && d.name.eq_ignore_ascii_case("Windows"))
+        })
+    }
+
     pub fn query_listing(
         &self,
         req: &ExplorerListingRequest,
+    ) -> AppResult<ExplorerListingResponse> {
+        let default_env = SafetyEnvironmentSnapshot::default();
+        let mount_path = Path::new(&self.mount_point);
+        let empty = Path::new("");
+        let default_ctx = SafetyPolicyContext {
+            expected_volume_id: &self.volume_id,
+            mount_root: mount_path,
+            app_local_data_dir: empty,
+            active_quarantine_root: empty,
+            default_quarantine_root: empty,
+            env: &default_env,
+            verified_personal_roots: &[],
+            current_user_profile_override: None,
+            system_temp_override: None,
+            volume_has_windows_dir: self.tree_has_windows_root_dir(),
+        };
+        self.query_listing_with_policy(req, &default_ctx)
+    }
+
+    pub fn query_listing_with_policy(
+        &self,
+        req: &ExplorerListingRequest,
+        policy_ctx: &SafetyPolicyContext<'_>,
     ) -> AppResult<ExplorerListingResponse> {
         let target_dir_id = self.resolve_target_dir_id(req)?;
         let dir = self
@@ -642,6 +691,7 @@ impl ScanTreeIndex {
                         files_count: 0,
                         folders_count: 0,
                         skipped_count: 1,
+                        safety_hint: None,
                     });
                 }
                 continue;
@@ -674,16 +724,22 @@ impl ScanTreeIndex {
                 files_count: files_cnt,
                 folders_count: child.subtree_folders_count,
                 skipped_count: child.subtree_skipped_count,
+                safety_hint: None,
             });
         }
 
-        // 2. Retained direct files
+        // 2. Retained direct files (annotated with central structural safety classification)
+        let mount_root_path = Path::new(&self.mount_point);
         for (file_idx, file) in dir.direct_files.iter().enumerate() {
             if let Some(cat) = active_cat {
                 if file.category != cat {
                     continue;
                 }
             }
+            let full_file_path =
+                crate::domain::platform::join_child_display_path(&current_path, &file.name);
+            let hint =
+                classify_scanned_tree_path(Path::new(&full_file_path), mount_root_path, policy_ctx);
             measured_rows.push(ExplorerItemRow {
                 key: format!("file:{target_dir_id}:{file_idx}"),
                 name: file.name.clone(),
@@ -697,6 +753,7 @@ impl ScanTreeIndex {
                 files_count: 1,
                 folders_count: 0,
                 skipped_count: 0,
+                safety_hint: Some(hint),
             });
         }
 
@@ -731,6 +788,7 @@ impl ScanTreeIndex {
                 files_count: rem_count,
                 folders_count: 0,
                 skipped_count: 0,
+                safety_hint: None,
             });
         }
 
@@ -750,6 +808,7 @@ impl ScanTreeIndex {
                     files_count: 0,
                     folders_count: 0,
                     skipped_count: 1,
+                    safety_hint: None,
                 });
             }
             let omitted_direct_skipped = dir
@@ -772,6 +831,7 @@ impl ScanTreeIndex {
                     files_count: 0,
                     folders_count: 0,
                     skipped_count: omitted_direct_skipped,
+                    safety_hint: None,
                 });
             }
         }
@@ -901,6 +961,29 @@ impl ScanTreeIndex {
         &self,
         req: &LargestFilesRequest,
     ) -> AppResult<LargestFilesResponse> {
+        let default_env = SafetyEnvironmentSnapshot::default();
+        let mount_path = Path::new(&self.mount_point);
+        let empty = Path::new("");
+        let default_ctx = SafetyPolicyContext {
+            expected_volume_id: &self.volume_id,
+            mount_root: mount_path,
+            app_local_data_dir: empty,
+            active_quarantine_root: empty,
+            default_quarantine_root: empty,
+            env: &default_env,
+            verified_personal_roots: &[],
+            current_user_profile_override: None,
+            system_temp_override: None,
+            volume_has_windows_dir: self.tree_has_windows_root_dir(),
+        };
+        self.query_largest_files_with_policy(req, &default_ctx)
+    }
+
+    pub fn query_largest_files_with_policy(
+        &self,
+        req: &LargestFilesRequest,
+        policy_ctx: &SafetyPolicyContext<'_>,
+    ) -> AppResult<LargestFilesResponse> {
         #[derive(Debug, Clone, PartialEq, Eq)]
         struct RankedTreeFile {
             allocated_bytes: u64,
@@ -908,6 +991,9 @@ impl ScanTreeIndex {
             name: String,
             dir_id: u32,
             file_idx: usize,
+            full_path: String,
+            parent_path: String,
+            safety_hint: ScannedSafetyHint,
         }
 
         impl Ord for RankedTreeFile {
@@ -928,33 +1014,75 @@ impl ScanTreeIndex {
 
         let cap = req.limit.clamp(1, 200);
         let active_cat = req.category_filter;
+        let mount_root_path = Path::new(&self.mount_point);
         let mut heap: BinaryHeap<Reverse<RankedTreeFile>> = BinaryHeap::with_capacity(cap + 1);
+        let mut user_files_matched = 0u64;
+        let mut protected_files_matched = 0u64;
+        let mut temp_files_matched = 0u64;
+        let mut unverified_files_matched = 0u64;
 
         for (dir_idx, dir) in self.dirs.iter().enumerate() {
-            if dir.vanished || dir.unreadable_reason.is_some() {
+            if dir.vanished || dir.unreadable_reason.is_some() || dir.direct_files.is_empty() {
                 continue;
             }
             let dir_id = dir_idx as u32;
+            let (_, parent_path) = self.build_breadcrumbs(dir_id);
+
             for (file_idx, file) in dir.direct_files.iter().enumerate() {
-                if heap.len() >= cap {
-                    if let Some(smallest) = heap.peek() {
-                        if file.allocated_bytes < smallest.0.allocated_bytes {
-                            // `direct_files` is sorted descending by `allocated_bytes`
-                            break;
-                        }
-                    }
-                }
                 if let Some(cat) = active_cat {
                     if file.category != cat {
                         continue;
                     }
                 }
+                let full_path =
+                    crate::domain::platform::join_child_display_path(&parent_path, &file.name);
+                let hint =
+                    classify_scanned_tree_path(Path::new(&full_path), mount_root_path, policy_ctx);
+                match hint.group {
+                    ScannedFileGroup::PersonalCandidate => {
+                        user_files_matched = user_files_matched.saturating_add(1);
+                    }
+                    ScannedFileGroup::Protected => {
+                        protected_files_matched = protected_files_matched.saturating_add(1);
+                    }
+                    ScannedFileGroup::TemporaryCandidate => {
+                        temp_files_matched = temp_files_matched.saturating_add(1);
+                    }
+                    ScannedFileGroup::CheckRequired => {
+                        unverified_files_matched = unverified_files_matched.saturating_add(1);
+                    }
+                }
+
+                let matches_scope = match req.scope {
+                    LargestFilesScope::UserFiles => {
+                        hint.group == ScannedFileGroup::PersonalCandidate
+                    }
+                    LargestFilesScope::AllFiles => true,
+                    LargestFilesScope::SystemAndProtected => {
+                        hint.group == ScannedFileGroup::Protected
+                    }
+                };
+                if !matches_scope {
+                    continue;
+                }
+
+                if heap.len() >= cap {
+                    if let Some(smallest) = heap.peek() {
+                        if file.allocated_bytes < smallest.0.allocated_bytes {
+                            continue;
+                        }
+                    }
+                }
+
                 let candidate = RankedTreeFile {
                     allocated_bytes: file.allocated_bytes,
                     logical_bytes: file.logical_bytes,
                     name: file.name.clone(),
                     dir_id,
                     file_idx,
+                    full_path,
+                    parent_path: parent_path.clone(),
+                    safety_hint: hint,
                 };
                 if heap.len() < cap {
                     heap.push(Reverse(candidate));
@@ -976,22 +1104,17 @@ impl ScanTreeIndex {
             let Some(file_rec) = dir_node.direct_files.get(w.file_idx) else {
                 continue;
             };
-            let (_, parent_path) = self.build_breadcrumbs(w.dir_id);
-            let full_path = if parent_path.ends_with('\\') || parent_path.ends_with('/') {
-                format!("{parent_path}{}", file_rec.name)
-            } else {
-                format!("{parent_path}\\{}", file_rec.name)
-            };
             items.push(LargestFileItem {
                 key: format!("file:{}:{}", w.dir_id, w.file_idx),
                 name: file_rec.name.clone(),
-                path: full_path,
-                parent_path,
+                path: w.full_path,
+                parent_path: w.parent_path,
                 parent_dir_id: w.dir_id,
                 category: file_rec.category,
                 extension: extract_lowercase_extension(&file_rec.name),
                 allocated_bytes: file_rec.allocated_bytes,
                 logical_bytes: file_rec.logical_bytes,
+                safety_hint: w.safety_hint,
             });
         }
 
@@ -1008,8 +1131,13 @@ impl ScanTreeIndex {
         Ok(LargestFilesResponse {
             scan_id: self.scan_id.clone(),
             volume_id: self.volume_id.clone(),
+            scope: req.scope,
             items,
             total_files_scanned,
+            user_files_matched,
+            protected_files_matched,
+            temp_files_matched,
+            unverified_files_matched,
         })
     }
 
@@ -1852,6 +1980,7 @@ mod tests {
             .query_largest_files(&LargestFilesRequest {
                 volume_id: "vol:{test-d}".into(),
                 scan_id: "scan-test-1".into(),
+                scope: LargestFilesScope::AllFiles,
                 category_filter: None,
                 limit: 3,
             })
@@ -1865,18 +1994,192 @@ mod tests {
         assert!(top.items[0].path.starts_with(r"D:\"));
         assert!(top.items[0].key.starts_with("file:"));
 
-        let only_videos = tree
+        // Without a verified personal root on D:\, `UserFiles` stays empty (`unverified_files_matched > 0`)
+        let unverified_user_query = tree
             .query_largest_files(&LargestFilesRequest {
                 volume_id: "vol:{test-d}".into(),
                 scan_id: "scan-test-1".into(),
+                scope: LargestFilesScope::UserFiles,
                 category_filter: Some(FileCategory::Videos),
                 limit: 10,
             })
+            .expect("unverified largest videos");
+        assert!(unverified_user_query.items.is_empty());
+        assert_eq!(unverified_user_query.unverified_files_matched, 2);
+
+        // Once `D:\Media` is registered as a verified personal root, `UserFiles` surfaces those videos
+        let default_env = SafetyEnvironmentSnapshot::default();
+        let verified_roots = vec![std::path::PathBuf::from(r"D:\Media")];
+        let verified_ctx = SafetyPolicyContext {
+            expected_volume_id: "vol:{test-d}",
+            mount_root: Path::new("D:\\"),
+            app_local_data_dir: Path::new(""),
+            active_quarantine_root: Path::new(""),
+            default_quarantine_root: Path::new(""),
+            env: &default_env,
+            verified_personal_roots: &verified_roots,
+            current_user_profile_override: None,
+            system_temp_override: None,
+            volume_has_windows_dir: false,
+        };
+        let only_videos = tree
+            .query_largest_files_with_policy(
+                &LargestFilesRequest {
+                    volume_id: "vol:{test-d}".into(),
+                    scan_id: "scan-test-1".into(),
+                    scope: LargestFilesScope::UserFiles,
+                    category_filter: Some(FileCategory::Videos),
+                    limit: 10,
+                },
+                &verified_ctx,
+            )
             .expect("filtered largest videos");
-        assert!(!only_videos.items.is_empty());
+        assert_eq!(only_videos.items.len(), 2);
         assert!(only_videos
             .items
             .iter()
             .all(|item| item.category == FileCategory::Videos));
+    }
+
+    #[test]
+    fn v121_followup_largest_files_separates_protected_temporary_personal_and_unverified_groups() {
+        // 0: C:\  (pagefile.sys)
+        //   1: Windows
+        //     2: System32 (ntoskrnl.exe)
+        //   3: Users
+        //     4: Alice
+        //       5: Videos (capture_4k.mp4)
+        //       6: AppData
+        //         7: Local
+        //           8: Temp (MSI8F42.tmp, ~DF4B10.tmp)
+        //   9: UnverifiedScratch (raw_capture.bin)
+        let mut root = PartialDirRecord::new(0, None, 0, "C:\\".into());
+        root.add_regular_file("pagefile.sys".into(), 16 * 1024 * 1024, 16 * 1024 * 1024);
+
+        let win = PartialDirRecord::new(1, Some(0), 1, "Windows".into());
+        let mut sys32 = PartialDirRecord::new(2, Some(1), 2, "System32".into());
+        sys32.add_regular_file("ntoskrnl.exe".into(), 12 * 1024 * 1024, 12 * 1024 * 1024);
+
+        let users = PartialDirRecord::new(3, Some(0), 1, "Users".into());
+        let alice = PartialDirRecord::new(4, Some(3), 2, "Alice".into());
+        let mut videos = PartialDirRecord::new(5, Some(4), 3, "Videos".into());
+        videos.add_regular_file("capture_4k.mp4".into(), 8 * 1024 * 1024, 8 * 1024 * 1024);
+
+        let appdata = PartialDirRecord::new(6, Some(4), 3, "AppData".into());
+        let local = PartialDirRecord::new(7, Some(6), 4, "Local".into());
+        let mut temp_dir = PartialDirRecord::new(8, Some(7), 5, "Temp".into());
+        temp_dir.add_regular_file("MSI8F42.tmp".into(), 4 * 1024 * 1024, 4 * 1024 * 1024);
+        temp_dir.add_regular_file("~DF4B10.tmp".into(), 2 * 1024 * 1024, 2 * 1024 * 1024);
+
+        let mut scratch = PartialDirRecord::new(9, Some(0), 1, "UnverifiedScratch".into());
+        scratch.add_regular_file("raw_capture.bin".into(), 6 * 1024 * 1024, 6 * 1024 * 1024);
+
+        let tree = ScanTreeIndex::from_partial_records(
+            "scan-v121-groups".into(),
+            "vol:{test-c}".into(),
+            "C:\\".into(),
+            10,
+            vec![
+                root, win, sys32, users, alice, videos, appdata, local, temp_dir, scratch,
+            ],
+        );
+
+        let env = SafetyEnvironmentSnapshot {
+            os_family: crate::domain::platform::HostOsFamily::Windows,
+            current_uid: None,
+            windows_dir: Some(std::path::PathBuf::from(r"C:\Windows")),
+            system_dir: Some(std::path::PathBuf::from(r"C:\Windows\System32")),
+            system_x86_dir: None,
+            program_files_dirs: vec![std::path::PathBuf::from(r"C:\Program Files")],
+            program_data_dir: Some(std::path::PathBuf::from(r"C:\ProgramData")),
+            users_root_dir: Some(std::path::PathBuf::from(r"C:\Users")),
+            public_profile_dir: Some(std::path::PathBuf::from(r"C:\Users\Public")),
+            current_user_profile_dir: Some(std::path::PathBuf::from(r"C:\Users\Alice")),
+            current_user_local_appdata_dir: Some(std::path::PathBuf::from(
+                r"C:\Users\Alice\AppData\Local",
+            )),
+            current_user_roaming_appdata_dir: None,
+            current_user_locallow_appdata_dir: None,
+            current_user_approved_known_dirs: vec![std::path::PathBuf::from(
+                r"C:\Users\Alice\Videos",
+            )],
+            extra_protected_dirs: Vec::new(),
+            system_temp_dir: Some(std::path::PathBuf::from(
+                r"C:\Users\Alice\AppData\Local\Temp",
+            )),
+            current_exe_path: None,
+            gravity_install_dirs: Vec::new(),
+        };
+        let app_data =
+            std::path::PathBuf::from(r"C:\Users\Alice\AppData\Local\com.gravity.storagedetective");
+        let vault = app_data.join("quarantine");
+        let ctx = SafetyPolicyContext {
+            expected_volume_id: "vol:{test-c}",
+            mount_root: Path::new(r"C:\"),
+            app_local_data_dir: &app_data,
+            active_quarantine_root: &vault,
+            default_quarantine_root: &vault,
+            env: &env,
+            verified_personal_roots: &[],
+            current_user_profile_override: None,
+            system_temp_override: None,
+            volume_has_windows_dir: true,
+        };
+
+        // 1. System & protected MUST contain ONLY `Protected` files — zero temporary candidates!
+        let sys_res = tree
+            .query_largest_files_with_policy(
+                &LargestFilesRequest {
+                    volume_id: "vol:{test-c}".into(),
+                    scan_id: "scan-v121-groups".into(),
+                    scope: LargestFilesScope::SystemAndProtected,
+                    category_filter: None,
+                    limit: 50,
+                },
+                &ctx,
+            )
+            .expect("SystemAndProtected query");
+        let sys_names: Vec<&str> = sys_res.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(sys_names, vec!["pagefile.sys", "ntoskrnl.exe"]);
+        assert!(sys_res
+            .items
+            .iter()
+            .all(|i| i.safety_hint.group == ScannedFileGroup::Protected));
+
+        // 2. Large user files MUST contain ONLY `PersonalCandidate` files (and badge says "Check required" until live approval!)
+        let user_res = tree
+            .query_largest_files_with_policy(
+                &LargestFilesRequest {
+                    volume_id: "vol:{test-c}".into(),
+                    scan_id: "scan-v121-groups".into(),
+                    scope: LargestFilesScope::UserFiles,
+                    category_filter: None,
+                    limit: 50,
+                },
+                &ctx,
+            )
+            .expect("UserFiles query");
+        let user_names: Vec<&str> = user_res.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(user_names, vec!["capture_4k.mp4"]);
+        assert_eq!(user_res.items[0].safety_hint.badge_label, "Check required");
+
+        // 3. All files preserves 100% full disk accounting across all 4 groups
+        let all_res = tree
+            .query_largest_files_with_policy(
+                &LargestFilesRequest {
+                    volume_id: "vol:{test-c}".into(),
+                    scan_id: "scan-v121-groups".into(),
+                    scope: LargestFilesScope::AllFiles,
+                    category_filter: None,
+                    limit: 50,
+                },
+                &ctx,
+            )
+            .expect("AllFiles query");
+        assert_eq!(all_res.items.len(), 6);
+        assert_eq!(all_res.protected_files_matched, 2);
+        assert_eq!(all_res.temp_files_matched, 2);
+        assert_eq!(all_res.user_files_matched, 1);
+        assert_eq!(all_res.unverified_files_matched, 1);
     }
 }

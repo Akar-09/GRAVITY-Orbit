@@ -23,6 +23,15 @@ pub async fn start_volume_scan(
                     .into(),
             ));
         }
+        let _ = app
+            .cleanup
+            .revoke_manual_sessions(None, Some(volume_id.trim()));
+        let _ = app
+            .cleanup
+            .revoke_cleanup_confirmations(None, None, Some(volume_id.trim()));
+        let _ = app
+            .cleanup
+            .revoke_preview_session(None, Some(volume_id.trim()));
         let handle_for_emit = app_handle.clone();
         app.scanner.start_scan(
             &volume_id,

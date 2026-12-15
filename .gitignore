@@ -11,6 +11,9 @@ coverage/
 src-tauri/target/
 dist-release/*.exe
 dist-release/*.zip
+dist-release/**/*.exe
+dist-release/**/*.zip
+dist-release/v1.2.1/public-snapshot/
 
 # Local databases & logs (never commit runtime data)
 *.db

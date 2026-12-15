@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   ArrowUpRight,
+  CheckSquare,
+  Copy,
   FileText,
   Filter,
   Folder,
@@ -9,8 +11,10 @@ import {
   Info,
   LayoutGrid,
   Loader2,
+  Lock,
   RefreshCw,
   Scan,
+  ShieldAlert,
   Trash2,
   TriangleAlert,
   X,
@@ -22,30 +26,44 @@ import {
   formatOrbitDriveTitle,
   OrbitDrivePicker,
 } from "../components/orbit/OrbitVisuals";
+import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
 import { Card } from "../components/ui/Card";
 import { ErrorBanner } from "../components/ui/ErrorBanner";
 import { Skeleton } from "../components/ui/Skeleton";
 import {
   buildVolumeScanKey,
+  type FocusedFileInspectionTarget,
+  formatNonProtectedFileBadge,
   joinWinPath,
   type ManualFileSelectionItem,
   normalizeWinPathKey,
   useManualDeleteStore,
 } from "../features/cleanup/manualDeleteStore";
+import { tauriCleanupApi } from "../services/ipc/cleanupApi";
 import { ExplorerBreadcrumbs } from "../features/explorer/ExplorerBreadcrumbs";
 import { FileCategoryFilterBar } from "../features/explorer/FileCategoryFilterBar";
 import { useExplorerStore } from "../features/explorer/explorerStore";
 import { StorageExplorerTable } from "../features/explorer/StorageExplorerTable";
 import { SkippedPathsDisclosure } from "../features/scanner/SkippedPathsDisclosure";
+import { useSettingsStore } from "../features/settings/settingsStore";
 import { useEffectiveReducedMotion } from "../features/settings/useReducedMotion";
 import {
   formatBytes,
   formatBytesCompact,
   formatExactBytes,
 } from "../services/format/bytes";
+import {
+  parentPlatformFolderPath,
+  resolvePlatformProfile,
+} from "../services/platform/platform";
 import type { VolumeInfo } from "../types/drive";
-import { FILE_CATEGORY_META, type FileCategory } from "../types/explorer";
+import {
+  FILE_CATEGORY_META,
+  type FileCategory,
+  type LargestFilesScope,
+  type ScannedSafetyHint,
+} from "../types/explorer";
 import type { GravityIpcError } from "../types/ipc";
 import type { ScanProgressEvent, ScanSummary } from "../types/scan";
 import type { UserSettings } from "../types/settings";
@@ -93,6 +111,9 @@ export function StorageExplorerPage({
 }: StorageExplorerPageProps) {
   const unitSystem = settings.unitSystem;
   const reducedMotion = useEffectiveReducedMotion(settings.motionPreference);
+  const appInfo = useSettingsStore((s) => s.appInfo);
+  const platformProfile = resolvePlatformProfile(appInfo);
+  const isManualDeleteSupported = platformProfile.supportsVerifiedManualDelete;
   const cap = selectedVolume?.capacity ?? null;
   const [showInlineMap, setShowInlineMap] = useState(false);
 
@@ -123,11 +144,30 @@ export function StorageExplorerPage({
   const deletedByVolumeScan = useManualDeleteStore(
     (s) => s.deletedByVolumeScan,
   );
+  const safetyByVolume = useManualDeleteStore((s) => s.safetyByVolume);
+  const checkingPathsByVolume = useManualDeleteStore(
+    (s) => s.checkingPathsByVolume,
+  );
+  const focusedFileByVolume = useManualDeleteStore(
+    (s) => s.focusedFileByVolume,
+  );
+  const mixedSelectionNotice = useManualDeleteStore(
+    (s) => s.mixedSelectionNotice,
+  );
+  const inspectVisibleFilesSafety = useManualDeleteStore(
+    (s) => s.inspectVisibleFilesSafety,
+  );
+  const focusFileForInspection = useManualDeleteStore(
+    (s) => s.focusFileForInspection,
+  );
   const toggleFileSelection = useManualDeleteStore(
     (s) => s.toggleFileSelection,
   );
   const selectSingleFile = useManualDeleteStore((s) => s.selectSingleFile);
   const selectFileRange = useManualDeleteStore((s) => s.selectFileRange);
+  const selectAllEligibleFiles = useManualDeleteStore(
+    (s) => s.selectAllEligibleFiles,
+  );
   const clearVolumeSelection = useManualDeleteStore(
     (s) => s.clearVolumeSelection,
   );
@@ -137,6 +177,20 @@ export function StorageExplorerPage({
   const openConfirmationForSelectedFiles = useManualDeleteStore(
     (s) => s.openConfirmationForSelectedFiles,
   );
+  const dismissMixedSelectionNotice = useManualDeleteStore(
+    (s) => s.dismissMixedSelectionNotice,
+  );
+  const setReadOnlyProtectedView = useManualDeleteStore(
+    (s) => s.setReadOnlyProtectedView,
+  );
+  const revokeBackendAuthorizations = useManualDeleteStore(
+    (s) => s.revokeBackendAuthorizations,
+  );
+  const [isVerifyingPersonalFolder, setIsVerifyingPersonalFolder] =
+    useState(false);
+  const [personalFolderNotice, setPersonalFolderNotice] = useState<
+    string | null
+  >(null);
 
   const volumeId = selectedVolume?.volumeId ?? null;
   const scanId = usableScanSummary?.scanId ?? null;
@@ -152,6 +206,82 @@ export function StorageExplorerPage({
 
   const largestView =
     volumeId !== null ? largestFilesByVolume[volumeId] : undefined;
+  const activeLargestScope: LargestFilesScope =
+    largestView?.scope ?? "user_files";
+  const isReadOnlyProtectedView =
+    browseMode === "largest_files" &&
+    activeLargestScope === "system_and_protected";
+
+  // Independently lock the entire `System & protected` view read-only: clear prior selections,
+  // close menus/confirmations, revoke backend sessions, and block late inspection responses!
+  useEffect(() => {
+    if (volumeId !== null) {
+      setReadOnlyProtectedView(volumeId, isReadOnlyProtectedView);
+    }
+  }, [isReadOnlyProtectedView, setReadOnlyProtectedView, volumeId]);
+
+  const handleSelectLargestScope = (nextScope: LargestFilesScope) => {
+    if (volumeId === null || scanId === null) {
+      return;
+    }
+    setReadOnlyProtectedView(volumeId, nextScope === "system_and_protected");
+    revokeBackendAuthorizations({ volumeId });
+    clearVolumeSelection(volumeId);
+    focusFileForInspection(volumeId, null);
+    void loadLargestFiles(
+      volumeId,
+      scanId,
+      largestView?.categoryFilter ?? null,
+      200,
+      nextScope,
+    );
+  };
+
+  const handleVerifyPersonalFolder = async (folderPath: string) => {
+    if (
+      volumeId === null ||
+      scanId === null ||
+      !folderPath ||
+      isVerifyingPersonalFolder ||
+      !tauriCleanupApi.addVerifiedPersonalRoot
+    ) {
+      return;
+    }
+    setIsVerifyingPersonalFolder(true);
+    setPersonalFolderNotice(null);
+    try {
+      await tauriCleanupApi.addVerifiedPersonalRoot(folderPath, volumeId);
+      setPersonalFolderNotice(
+        `Verified '${folderPath}' as a personal data folder for manual file review.`,
+      );
+      if (listing !== null) {
+        await navigateToDir(volumeId, scanId, listing.currentDirId);
+      }
+      await loadLargestFiles(
+        volumeId,
+        scanId,
+        largestView?.categoryFilter ?? null,
+        200,
+        activeLargestScope === "system_and_protected"
+          ? "user_files"
+          : activeLargestScope,
+      );
+      const nextPaths = visiblePathsToInspect;
+      if (nextPaths.length > 0) {
+        await inspectVisibleFilesSafety(volumeId, scanId, nextPaths, {
+          forceRevalidate: true,
+        });
+      }
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Folder could not be verified as a personal data directory.";
+      setPersonalFolderNotice(msg);
+    } finally {
+      setIsVerifyingPersonalFolder(false);
+    }
+  };
 
   useEffect(() => {
     if (
@@ -162,7 +292,7 @@ export function StorageExplorerPage({
       largestView?.scanId !== scanId &&
       !largestView?.isLoading
     ) {
-      void loadLargestFiles(volumeId, scanId, null, 200);
+      void loadLargestFiles(volumeId, scanId, null, 200, "user_files");
     }
   }, [
     browseMode,
@@ -192,10 +322,45 @@ export function StorageExplorerPage({
         : {},
     [deletedByVolumeScan, scanId, volumeId],
   );
-  const selectedFilesForVolume = useMemo(
-    () => (volumeId !== null ? (selectedFilesByVolume[volumeId] ?? {}) : {}),
-    [selectedFilesByVolume, volumeId],
+  const liveSafetyForVolume = useMemo(
+    () => (volumeId !== null ? (safetyByVolume[volumeId] ?? {}) : {}),
+    [safetyByVolume, volumeId],
   );
+  const checkingForVolume = useMemo(
+    () => (volumeId !== null ? (checkingPathsByVolume[volumeId] ?? {}) : {}),
+    [checkingPathsByVolume, volumeId],
+  );
+  const focusedFile =
+    volumeId !== null ? (focusedFileByVolume[volumeId] ?? null) : null;
+  const focusedFilePathKey = focusedFile
+    ? normalizeWinPathKey(focusedFile.path)
+    : null;
+
+  // Strictly count ONLY live-verified eligible files in selection and reclaim totals (and 0 in read-only protected view or read-only OS mode)!
+  const selectedFilesForVolume = useMemo(() => {
+    if (
+      volumeId === null ||
+      isReadOnlyProtectedView ||
+      !isManualDeleteSupported
+    ) {
+      return {};
+    }
+    const rawMap = selectedFilesByVolume[volumeId] ?? {};
+    const verifiedMap: Record<string, ManualFileSelectionItem> = {};
+    for (const [k, item] of Object.entries(rawMap)) {
+      if (liveSafetyForVolume[k]?.canManualDelete === true) {
+        verifiedMap[k] = item;
+      }
+    }
+    return verifiedMap;
+  }, [
+    isManualDeleteSupported,
+    isReadOnlyProtectedView,
+    liveSafetyForVolume,
+    selectedFilesByVolume,
+    volumeId,
+  ]);
+
   const selectedFilesList = useMemo(
     () => Object.values(selectedFilesForVolume),
     [selectedFilesForVolume],
@@ -245,17 +410,91 @@ export function StorageExplorerPage({
     [deletedForActiveScan, largestView?.items],
   );
 
-  // Support Alt+ArrowUp anywhere on Files to ascend to parent folder
+  // Bounded visible-row paths for live backend safety inspection (zero disk walk, <= 200 paths; skipped completely in `System & protected`)
+  const visiblePathsToInspect = useMemo(() => {
+    if (isReadOnlyProtectedView) {
+      return [];
+    }
+    const paths: string[] = [];
+    if (browseMode === "largest_files") {
+      for (const item of visibleLargestFiles) {
+        if (paths.length >= 200) {
+          break;
+        }
+        paths.push(item.path);
+      }
+    } else if (listing !== null) {
+      for (const row of visibleTableItems) {
+        if (row.kind !== "file") {
+          continue;
+        }
+        if (paths.length >= 200) {
+          break;
+        }
+        paths.push(joinWinPath(listing.currentPath, row.name));
+      }
+    }
+    if (focusedFile && !paths.includes(focusedFile.path)) {
+      paths.unshift(focusedFile.path);
+    }
+    return paths.slice(0, 200);
+  }, [
+    browseMode,
+    focusedFile,
+    isReadOnlyProtectedView,
+    listing,
+    visibleLargestFiles,
+    visibleTableItems,
+  ]);
+
+  useEffect(() => {
+    if (
+      volumeId !== null &&
+      scanId !== null &&
+      visiblePathsToInspect.length > 0
+    ) {
+      void inspectVisibleFilesSafety(volumeId, scanId, visiblePathsToInspect);
+    }
+  }, [inspectVisibleFilesSafety, scanId, visiblePathsToInspect, volumeId]);
+
+  // Revalidate visible paths upon window focus or resuming from system tray
+  useEffect(() => {
+    if (
+      volumeId === null ||
+      scanId === null ||
+      visiblePathsToInspect.length === 0
+    ) {
+      return;
+    }
+    const revalidate = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      void inspectVisibleFilesSafety(volumeId, scanId, visiblePathsToInspect, {
+        forceRevalidate: true,
+      });
+    };
+    window.addEventListener("focus", revalidate);
+    document.addEventListener("visibilitychange", revalidate);
+    return () => {
+      window.removeEventListener("focus", revalidate);
+      document.removeEventListener("visibilitychange", revalidate);
+    };
+  }, [inspectVisibleFilesSafety, scanId, visiblePathsToInspect, volumeId]);
+
+  // Support Alt+ArrowUp (Windows/Linux) and ⌘↑ (macOS) anywhere on Files to ascend to parent folder
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (
-        ev.defaultPrevented ||
-        isExplorerLoading ||
-        !ev.altKey ||
-        ev.ctrlKey ||
-        ev.metaKey ||
-        ev.shiftKey
-      ) {
+      if (ev.defaultPrevented || isExplorerLoading || ev.shiftKey || ev.ctrlKey) {
+        return;
+      }
+      const isParentModifier = platformProfile.usesMacosWindowChrome
+        ? (ev.metaKey && !ev.altKey) || (ev.altKey && !ev.metaKey)
+        : ev.altKey && !ev.metaKey;
+      if (!isParentModifier) {
         return;
       }
       if (
@@ -271,7 +510,14 @@ export function StorageExplorerPage({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [volumeId, scanId, isExplorerLoading, listing?.parentDirId, navigateToDir]);
+  }, [
+    volumeId,
+    scanId,
+    isExplorerLoading,
+    listing?.parentDirId,
+    navigateToDir,
+    platformProfile.usesMacosWindowChrome,
+  ]);
 
   const isVolumeReadableForScan =
     selectedVolume !== null &&
@@ -297,33 +543,28 @@ export function StorageExplorerPage({
     return detectGameFolderGuidance(listing.currentPath, directFiles);
   }, [listing, visibleTableItems]);
 
-  const selectionGameWarning = useMemo(() => {
-    for (const file of selectedFilesList) {
-      const parentIdx = Math.max(
-        file.path.lastIndexOf("\\"),
-        file.path.lastIndexOf("/"),
-      );
-      const parentDir = parentIdx > 0 ? file.path.slice(0, parentIdx) : file.path;
-      const g = detectGameFolderGuidance(parentDir);
-      if (g) {
-        return g.deleteBreakWarning;
-      }
-    }
-    return gameGuidance ? gameGuidance.deleteBreakWarning : null;
-  }, [gameGuidance, selectedFilesList]);
-
-  // Largest direct file in the current folder for the folder detail pane (`games.png`)
+  // Largest direct file in the current folder for the folder detail pane (focuses read-only on click!)
   const largestDirectFileInDir = useMemo(() => {
     if (!listing) return null;
-    let best: { name: string; key: string; bytes: number; path: string } | null =
-      null;
+    let best: {
+      name: string;
+      key: string;
+      bytes: number;
+      logicalBytes: number;
+      path: string;
+      category: FileCategory | null;
+      safetyHint: ScannedSafetyHint | null;
+    } | null = null;
     for (const row of visibleTableItems) {
       if (row.kind === "file" && (row.allocatedBytes ?? 0) > (best?.bytes ?? 0)) {
         best = {
           name: row.name,
           key: row.key,
           bytes: row.allocatedBytes ?? 0,
+          logicalBytes: row.logicalBytes ?? row.allocatedBytes ?? 0,
           path: joinWinPath(listing.currentPath, row.name),
+          category: row.category,
+          safetyHint: row.safetyHint ?? null,
         };
       }
     }
@@ -358,9 +599,105 @@ export function StorageExplorerPage({
         )
       : 0;
 
+  // Resolve safety details for `focusedFile` when inspecting a single file in the right detail pane
+  const focusedLiveSafety =
+    !isReadOnlyProtectedView && focusedFilePathKey !== null
+      ? liveSafetyForVolume[focusedFilePathKey]
+      : undefined;
+  const focusedIsStructurallyProtected =
+    isReadOnlyProtectedView ||
+    focusedFile?.safetyHint?.safetyClass === "protected";
+  const focusedIsProtected =
+    focusedIsStructurallyProtected ||
+    focusedLiveSafety?.safetyClass === "protected";
+  const focusedIsLiveEligible =
+    isManualDeleteSupported &&
+    !isReadOnlyProtectedView &&
+    !focusedIsStructurallyProtected &&
+    focusedLiveSafety?.canManualDelete === true;
+  const focusedIsChecking =
+    !isReadOnlyProtectedView &&
+    Boolean(focusedFile) &&
+    !focusedIsProtected &&
+    !focusedLiveSafety &&
+    Boolean(focusedFilePathKey && checkingForVolume[focusedFilePathKey]);
+  const focusedIsUnverifiedPersonalFolder =
+    isManualDeleteSupported &&
+    !isReadOnlyProtectedView &&
+    !focusedIsProtected &&
+    (focusedLiveSafety?.reasonCode === "unverified_personal_location" ||
+      (!focusedLiveSafety &&
+        focusedFile?.safetyHint?.reasonCode === "unverified_personal_location"));
+  const focusedParentFolderPath = useMemo(() => {
+    if (!focusedFile) {
+      return null;
+    }
+    return parentPlatformFolderPath(focusedFile.path);
+  }, [focusedFile]);
+
+  const currentFolderCanVerifyAsPersonal = useMemo(() => {
+    if (
+      !isManualDeleteSupported ||
+      isReadOnlyProtectedView ||
+      browseMode !== "folders" ||
+      !listing ||
+      listing.currentDirId === 0 ||
+      Boolean(gameGuidance)
+    ) {
+      return false;
+    }
+    return visibleTableItems.some(
+      (r) =>
+        r.kind === "file" &&
+        (r.safetyHint?.reasonCode === "unverified_personal_location" ||
+          liveSafetyForVolume[
+            normalizeWinPathKey(joinWinPath(listing.currentPath, r.name))
+          ]?.reasonCode === "unverified_personal_location"),
+    );
+  }, [
+    browseMode,
+    gameGuidance,
+    isManualDeleteSupported,
+    isReadOnlyProtectedView,
+    listing,
+    liveSafetyForVolume,
+    visibleTableItems,
+  ]);
+
+  const eligibleLargestSelectionItems: ManualFileSelectionItem[] = useMemo(
+    () =>
+      !isManualDeleteSupported || isReadOnlyProtectedView
+        ? []
+        : visibleLargestFiles
+            .filter((item) => {
+              if (item.safetyHint?.safetyClass === "protected") {
+                return false;
+              }
+              const k = normalizeWinPathKey(item.path);
+              const live = k ? liveSafetyForVolume[k] : undefined;
+              return Boolean(
+                live?.canManualDelete === true &&
+                  live.safetyClass === "ordinary_eligible_user_file",
+              );
+            })
+            .map((item) => ({
+              path: item.path,
+              name: item.name,
+              estimatedBytes: item.allocatedBytes,
+              category: item.category,
+              safetyHint: item.safetyHint ?? null,
+            })),
+    [
+      isManualDeleteSupported,
+      isReadOnlyProtectedView,
+      liveSafetyForVolume,
+      visibleLargestFiles,
+    ],
+  );
+
   return (
     <div className="space-y-5">
-      {/* Page Header matching games.png & game.png */}
+      {/* Page Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3.5">
           <h1 className="text-xl font-semibold tracking-tight text-[var(--color-text-primary)]">
@@ -390,7 +727,11 @@ export function StorageExplorerPage({
               <button
                 type="button"
                 aria-pressed={browseMode === "folders"}
-                onClick={() => setBrowseMode(volumeId, "folders")}
+                onClick={() => {
+                  setReadOnlyProtectedView(volumeId, false);
+                  revokeBackendAuthorizations({ volumeId });
+                  setBrowseMode(volumeId, "folders");
+                }}
                 className={`cursor-pointer rounded-lg px-2.5 py-1.5 font-medium transition-colors ${
                   browseMode === "folders"
                     ? "bg-[var(--color-bg-elevated)] text-[var(--color-text-primary)]"
@@ -402,14 +743,21 @@ export function StorageExplorerPage({
               <button
                 type="button"
                 aria-pressed={browseMode === "largest_files"}
-                onClick={() => setBrowseMode(volumeId, "largest_files")}
+                onClick={() => {
+                  setReadOnlyProtectedView(
+                    volumeId,
+                    activeLargestScope === "system_and_protected",
+                  );
+                  revokeBackendAuthorizations({ volumeId });
+                  setBrowseMode(volumeId, "largest_files");
+                }}
                 className={`cursor-pointer rounded-lg px-2.5 py-1.5 font-medium transition-colors ${
                   browseMode === "largest_files"
                     ? "bg-[var(--color-bg-elevated)] text-[var(--color-text-primary)]"
                     : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
                 }`}
               >
-                Largest files
+                Large user files
               </button>
             </div>
           ) : null}
@@ -497,6 +845,43 @@ export function StorageExplorerPage({
         </div>
       ) : null}
 
+      {!isManualDeleteSupported && platformProfile.destructiveReadOnlyReason ? (
+        <div
+          role="note"
+          data-testid="platform-readonly-files-banner"
+          className="flex items-start gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-3.5 py-2.5 text-xs text-[var(--color-text-secondary)]"
+        >
+          <Lock
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--color-text-muted)]"
+            aria-hidden="true"
+          />
+          <span>{platformProfile.destructiveReadOnlyReason}</span>
+        </div>
+      ) : null}
+
+      {mixedSelectionNotice ? (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-warning-banner-border)] bg-[var(--color-warning-banner-bg)] px-3.5 py-2 text-xs text-[var(--color-text-primary)]"
+        >
+          <div className="flex items-center gap-2">
+            <ShieldAlert
+              className="h-4 w-4 shrink-0 text-[var(--color-warning)]"
+              aria-hidden="true"
+            />
+            <span>{mixedSelectionNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={dismissMixedSelectionNotice}
+            aria-label="Dismiss selection notice"
+            className="cursor-pointer rounded p-0.5 text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
+
       {isScanningThisVolume && activeScan ? (
         <Card className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs">
           <div className="flex items-center gap-2.5">
@@ -508,8 +893,8 @@ export function StorageExplorerPage({
               Scanning {activeScan.mountPoint}…
             </span>
             <span className="text-[var(--color-text-secondary)] tabular-nums">
-              {activeScan.filesCount.toLocaleString()} files ·{" "}
-              {activeScan.foldersCount.toLocaleString()} folders ·{" "}
+              {activeScan.filesCount.toLocaleString()} files &middot;{" "}
+              {activeScan.foldersCount.toLocaleString()} folders &middot;{" "}
               {formatBytes(activeScan.scannedAllocatedBytes, unitSystem)}
             </span>
           </div>
@@ -530,7 +915,8 @@ export function StorageExplorerPage({
             </h2>
             <p className="max-w-md text-xs text-[var(--color-text-secondary)]">
               Scanning is strictly read-only and lets you explore folders, filter
-              by file type, inspect sizes, or select files to remove.
+              by file type, inspect system usage safely, or review your own
+              files.
             </p>
           </div>
           <Button
@@ -545,11 +931,11 @@ export function StorageExplorerPage({
         </Card>
       ) : null}
 
-      {/* Main Master-Detail Workspace (games.png & game.png) */}
+      {/* Main Master-Detail Workspace */}
       {selectedVolume && usableScanSummary ? (
         usableScanSummary.hasNestedTree ? (
           <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
-            {/* Left Column (~66%): Breadcrumbs, Filters, Game Banner, Table / Largest Files / Optional Map */}
+            {/* Left Column (~66%) */}
             <Card className="space-y-4 lg:col-span-8">
               {explorerError ? (
                 <ErrorBanner
@@ -572,17 +958,60 @@ export function StorageExplorerPage({
 
               {browseMode === "largest_files" ? (
                 <div className="space-y-3.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <h2 className="text-sm font-semibold text-[var(--color-text-primary)]">
-                        Largest files on {formatOrbitDriveTitle(selectedVolume)}
+                        {activeLargestScope === "user_files"
+                          ? `Large user files on ${formatOrbitDriveTitle(selectedVolume)}`
+                          : activeLargestScope === "system_and_protected"
+                            ? `System & protected files on ${formatOrbitDriveTitle(selectedVolume)}`
+                            : `All largest files on ${formatOrbitDriveTitle(selectedVolume)}`}
                       </h2>
                       <p className="text-xs text-[var(--color-text-secondary)]">
-                        Top individual files across all scanned folders, sorted
-                        largest first.
+                        {activeLargestScope === "user_files"
+                          ? "User-controlled files for manual review. System, app, and game files are excluded by default."
+                          : `Read-only disk accounting for protected ${platformProfile.osDisplayName}, application, and game files.`}
                       </p>
                     </div>
 
+                    {/* Safety Scope Filter: Large user files (default) | All files | System & protected */}
+                    <div
+                      role="group"
+                      aria-label="Largest files safety scope"
+                      className="inline-flex rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] p-0.5 text-[11px]"
+                    >
+                      {(
+                        [
+                          { id: "user_files", label: "Large user files" },
+                          { id: "all_files", label: "All files" },
+                          {
+                            id: "system_and_protected",
+                            label: "System & protected",
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const active = activeLargestScope === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => handleSelectLargestScope(opt.id)}
+                            className={`cursor-pointer rounded-full px-2.5 py-1 font-medium transition-colors ${
+                              active
+                                ? "bg-[var(--color-accent-soft)] text-[var(--color-text-primary)]"
+                                : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* File-type secondary pills + Select eligible user files */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
                       {(
                         [
@@ -607,6 +1036,7 @@ export function StorageExplorerPage({
                                   scanId,
                                   cat,
                                   200,
+                                  activeLargestScope,
                                 );
                               }
                             }}
@@ -623,6 +1053,27 @@ export function StorageExplorerPage({
                         );
                       })}
                     </div>
+
+                    {!isReadOnlyProtectedView &&
+                    volumeId !== null &&
+                    eligibleLargestSelectionItems.length > 1 ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          selectAllEligibleFiles(
+                            volumeId,
+                            eligibleLargestSelectionItems,
+                          )
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[var(--color-accent-text)] hover:underline"
+                      >
+                        <CheckSquare className="h-3 w-3" aria-hidden="true" />
+                        <span>
+                          Select eligible user files (
+                          {eligibleLargestSelectionItems.length})
+                        </span>
+                      </button>
+                    ) : null}
                   </div>
 
                   {largestView?.isLoading ? (
@@ -632,8 +1083,38 @@ export function StorageExplorerPage({
                       <Skeleton className="h-12 w-full" />
                     </div>
                   ) : visibleLargestFiles.length === 0 ? (
-                    <div className="py-8 text-center text-xs text-[var(--color-text-secondary)]">
-                      No matching files in this category.
+                    <div className="space-y-2 py-8 text-center text-xs text-[var(--color-text-secondary)]">
+                      <div>
+                        {activeLargestScope === "user_files"
+                          ? "No large ordinary user files matched this view."
+                          : "No matching files in this category."}
+                      </div>
+                      {activeLargestScope === "user_files" &&
+                      (largestView?.protectedFilesMatched ?? 0) > 0 &&
+                      volumeId !== null &&
+                      scanId !== null ? (
+                        <div>
+                          <span>
+                            {(
+                              largestView?.protectedFilesMatched ?? 0
+                            ).toLocaleString()}{" "}
+                            system, app, or game{" "}
+                            {largestView?.protectedFilesMatched === 1
+                              ? "file is"
+                              : "files are"}{" "}
+                            present on this drive.{" "}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSelectLargestScope("system_and_protected")
+                            }
+                            className="cursor-pointer font-semibold text-[var(--color-accent-text)] hover:underline"
+                          >
+                            Inspect System &amp; protected (read-only)
+                          </button>
+                        </div>
+                      ) : null}
                     </div>
                   ) : (
                     <div className="max-h-[520px] divide-y divide-[var(--color-border-subtle)] overflow-y-auto rounded-[var(--radius-md)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)]">
@@ -642,18 +1123,95 @@ export function StorageExplorerPage({
                           path: item.path,
                           name: item.name,
                           estimatedBytes: item.allocatedBytes,
+                          category: item.category,
+                          safetyHint: item.safetyHint ?? null,
                         };
                         const fKey = normalizeWinPathKey(item.path);
-                        const isChecked = Boolean(selectedFilesForVolume[fKey]);
-                        const itemGame = detectGameFolderGuidance(
-                          item.parentPath,
+                        const isStructProtected =
+                          isReadOnlyProtectedView ||
+                          item.safetyHint?.safetyClass === "protected";
+                        const liveItem = isReadOnlyProtectedView
+                          ? undefined
+                          : liveSafetyForVolume[fKey];
+                        const isEligible =
+                          isManualDeleteSupported &&
+                          !isReadOnlyProtectedView &&
+                          !isStructProtected &&
+                          liveItem?.canManualDelete === true;
+                        const isProtected =
+                          isStructProtected ||
+                          liveItem?.safetyClass === "protected";
+                        const isChecking =
+                          !isReadOnlyProtectedView &&
+                          !isProtected &&
+                          !liveItem &&
+                          Boolean(checkingForVolume[fKey]);
+
+                        const isChecked = Boolean(
+                          !isReadOnlyProtectedView &&
+                            isEligible &&
+                            selectedFilesForVolume[fKey],
                         );
+                        const isFocused = focusedFilePathKey === fKey;
+                        const statusLabel = isProtected
+                          ? (liveItem?.badgeLabel ??
+                            item.safetyHint?.badgeLabel ??
+                            "Protected")
+                          : formatNonProtectedFileBadge(
+                              item.safetyHint,
+                              liveItem,
+                              isChecking,
+                            );
+
                         return (
                           <div
                             key={item.path}
+                            tabIndex={0}
+                            onKeyDown={(ev) => {
+                              if (ev.key === "Enter") {
+                                ev.preventDefault();
+                                if (volumeId !== null) {
+                                  focusFileForInspection(volumeId, {
+                                    path: item.path,
+                                    name: item.name,
+                                    allocatedBytes: item.allocatedBytes,
+                                    logicalBytes: item.logicalBytes,
+                                    category: item.category,
+                                    safetyHint: item.safetyHint ?? null,
+                                  });
+                                }
+                              } else if (
+                                ev.key === " " &&
+                                !isReadOnlyProtectedView &&
+                                isEligible &&
+                                volumeId !== null
+                              ) {
+                                ev.preventDefault();
+                                toggleFileSelection(volumeId, fTarget);
+                              } else if (ev.key === " " || ev.key === "Delete") {
+                                if (isReadOnlyProtectedView) {
+                                  ev.preventDefault();
+                                }
+                              }
+                            }}
+                            onClick={() => {
+                              if (volumeId !== null) {
+                                focusFileForInspection(volumeId, {
+                                  path: item.path,
+                                  name: item.name,
+                                  allocatedBytes: item.allocatedBytes,
+                                  logicalBytes: item.logicalBytes,
+                                  category: item.category,
+                                  safetyHint: item.safetyHint ?? null,
+                                });
+                              }
+                            }}
                             onContextMenu={(ev) => {
                               if (volumeId === null) return;
                               ev.preventDefault();
+                              if (isReadOnlyProtectedView) {
+                                return;
+                              }
                               void openContextMenuForFile({
                                 x: ev.clientX,
                                 y: ev.clientY,
@@ -661,33 +1219,89 @@ export function StorageExplorerPage({
                                 clickedFile: fTarget,
                               });
                             }}
-                            className={`flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs transition-colors ${
-                              isChecked
+                            className={`flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-xs transition-colors ${
+                              isChecked || isFocused
                                 ? "bg-[var(--color-accent-soft)]"
                                 : "hover:bg-[var(--color-bg-elevated)]/70"
                             }`}
                           >
                             <div className="flex min-w-0 items-center gap-3">
-                              <input
-                                type="checkbox"
-                                checked={isChecked}
-                                onChange={() => {
-                                  if (volumeId !== null) {
-                                    toggleFileSelection(volumeId, fTarget);
-                                  }
-                                }}
-                                aria-label={`Select ${item.name} (${item.path})`}
-                                className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--color-accent)]"
-                              />
+                              {isEligible ? (
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onClick={(ev) => ev.stopPropagation()}
+                                  onChange={() => {
+                                    if (volumeId !== null) {
+                                      toggleFileSelection(volumeId, fTarget);
+                                    }
+                                  }}
+                                  aria-label={`Select ${item.name} (${item.path})`}
+                                  className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--color-accent)]"
+                                />
+                              ) : isProtected ? (
+                                <span
+                                  title={statusLabel}
+                                  aria-label={statusLabel}
+                                  className="flex h-4 w-4 shrink-0 items-center justify-center text-[var(--color-text-muted)]"
+                                >
+                                  <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                                </span>
+                              ) : isChecking ? (
+                                <span
+                                  title="Checking live file safety…"
+                                  aria-label="Checking live file safety"
+                                  className="flex h-4 w-4 shrink-0 items-center justify-center text-[var(--color-text-muted)]"
+                                >
+                                  <Loader2
+                                    className="h-3.5 w-3.5 animate-spin"
+                                    aria-hidden="true"
+                                  />
+                                </span>
+                              ) : (
+                                <span
+                                  title={statusLabel}
+                                  aria-label={statusLabel}
+                                  className="flex h-4 w-4 shrink-0 items-center justify-center text-[var(--color-warning)]"
+                                >
+                                  <ShieldAlert
+                                    className="h-3.5 w-3.5"
+                                    aria-hidden="true"
+                                  />
+                                </span>
+                              )}
+
                               <FileOrFolderBadgeIcon
                                 isDirectory={false}
                                 name={item.name}
                                 category={item.category}
-                                isGameContext={Boolean(itemGame)}
+                                isGameContext={
+                                  item.safetyHint?.reasonCode ===
+                                  "managed_game_installation"
+                                }
                               />
                               <div className="min-w-0">
-                                <div className="truncate font-semibold text-[var(--color-text-primary)]">
-                                  {item.name}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="truncate font-semibold text-[var(--color-text-primary)]">
+                                    {item.name}
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                      isProtected
+                                        ? "border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)]"
+                                        : isEligible
+                                          ? "bg-[var(--color-bg-elevated)] text-[var(--color-text-primary)]"
+                                          : "bg-[var(--color-warning-soft)] text-[var(--color-warning)]"
+                                    }`}
+                                  >
+                                    {isProtected ? (
+                                      <Lock
+                                        className="h-2.5 w-2.5 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                    ) : null}
+                                    <span>{statusLabel}</span>
+                                  </span>
                                 </div>
                                 <div className="selectable truncate font-mono text-[11px] text-[var(--color-text-secondary)]">
                                   {item.parentPath}
@@ -699,7 +1313,8 @@ export function StorageExplorerPage({
                               <button
                                 type="button"
                                 title="Open containing folder in Files"
-                                onClick={() => {
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
                                   if (volumeId !== null && scanId !== null) {
                                     void openDirectoryAndReveal(
                                       volumeId,
@@ -742,11 +1357,12 @@ export function StorageExplorerPage({
                     isLoading={isExplorerLoading}
                     unitSystem={unitSystem}
                     onNavigateDir={(dirId: number) => {
+                      revokeBackendAuthorizations({ volumeId });
                       void navigateToDir(volumeId, scanId, dirId);
                     }}
                   />
 
-                  {/* Contextual Game Launcher Uninstall Guidance (game.png: "To uninstall Call of Duty, use the Xbox app.") */}
+                  {/* Contextual Game Launcher Uninstall Guidance */}
                   {gameGuidance ? (
                     <div
                       role="note"
@@ -769,6 +1385,7 @@ export function StorageExplorerPage({
                     isLoading={isExplorerLoading}
                     unitSystem={unitSystem}
                     onSelectCategory={(cat) => {
+                      revokeBackendAuthorizations({ volumeId });
                       void setCategoryFilter(volumeId, scanId, cat);
                     }}
                   />
@@ -821,7 +1438,12 @@ export function StorageExplorerPage({
                     unitSystem={unitSystem}
                     isGameFolder={Boolean(gameGuidance)}
                     selectedFilesByKey={selectedFilesForVolume}
+                    liveSafetyByKey={liveSafetyForVolume}
+                    checkingSafetyByKey={checkingForVolume}
+                    focusedFilePathKey={focusedFilePathKey}
                     onOpenDirectory={(dirId) => {
+                      revokeBackendAuthorizations({ volumeId });
+                      focusFileForInspection(volumeId, null);
                       void navigateToDir(volumeId, scanId, dirId);
                     }}
                     onSortChange={(field) => {
@@ -836,18 +1458,48 @@ export function StorageExplorerPage({
                     onLoadEarlier={() => {
                       void loadEarlierItems(volumeId, scanId);
                     }}
-                    onToggleFileSelection={(file) => {
-                      toggleFileSelection(volumeId, file);
+                    onFocusFile={(target: FocusedFileInspectionTarget) => {
+                      focusFileForInspection(volumeId, target);
                     }}
-                    onSelectFileRange={(visibleFiles, targetFile) => {
-                      selectFileRange(volumeId, visibleFiles, targetFile);
-                    }}
-                    onClearFileSelection={() => {
-                      clearVolumeSelection(volumeId);
-                    }}
-                    onRequestDeleteSelectedFiles={() => {
-                      void openConfirmationForSelectedFiles(volumeId);
-                    }}
+                    onToggleFileSelection={
+                      isManualDeleteSupported
+                        ? (file) => {
+                            toggleFileSelection(volumeId, file);
+                          }
+                        : undefined
+                    }
+                    onSelectFileRange={
+                      isManualDeleteSupported
+                        ? (visibleFiles, targetFile) => {
+                            selectFileRange(
+                              volumeId,
+                              visibleFiles,
+                              targetFile,
+                            );
+                          }
+                        : undefined
+                    }
+                    onSelectAllEligibleFiles={
+                      isManualDeleteSupported
+                        ? (visibleFiles) => {
+                            selectAllEligibleFiles(volumeId, visibleFiles);
+                          }
+                        : undefined
+                    }
+                    onClearFileSelection={
+                      isManualDeleteSupported
+                        ? () => {
+                            clearVolumeSelection(volumeId);
+                          }
+                        : undefined
+                    }
+                    onRequestDeleteSelectedFiles={
+                      isManualDeleteSupported
+                        ? () => {
+                            void openConfirmationForSelectedFiles(volumeId);
+                          }
+                        : undefined
+                    }
                     onOpenFileContextMenu={(x, y, file) => {
                       void openContextMenuForFile({
                         x,
@@ -861,13 +1513,33 @@ export function StorageExplorerPage({
               ) : null}
             </Card>
 
-            {/* Right Column (~34%): Sticky Detail Pane (games.png & game.png) */}
+            {/* Right Column (~34%): Sticky Detail Pane */}
             <aside
               aria-label="Folder and selection details"
               className="lg:sticky lg:top-4 lg:col-span-4"
             >
               <Card className="space-y-4">
-                {selectedFilesList.length > 0 && volumeId !== null ? (
+                {personalFolderNotice ? (
+                  <div
+                    role="status"
+                    className="flex items-start justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-3 py-2 text-[11px] text-[var(--color-text-secondary)]"
+                  >
+                    <span>{personalFolderNotice}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPersonalFolderNotice(null)}
+                      aria-label="Dismiss folder verification notice"
+                      className="cursor-pointer text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : null}
+
+                {!isReadOnlyProtectedView &&
+                selectedFilesList.length > 0 &&
+                volumeId !== null ? (
+                  /* Mode 1: Verified Eligible User File Selection (neutral lilac styling — never green/disposable!) */
                   <>
                     <div className="flex items-start justify-between gap-2.5">
                       <div className="flex min-w-0 items-center gap-3">
@@ -875,22 +1547,20 @@ export function StorageExplorerPage({
                           aria-hidden="true"
                           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] text-[var(--color-accent-text)]"
                         >
-                          {selectionGameWarning ? (
-                            <Gamepad2 className="h-5 w-5" />
-                          ) : (
-                            <FileText className="h-5 w-5" />
-                          )}
+                          <FileText className="h-5 w-5" />
                         </span>
                         <div className="min-w-0">
-                          <h2 className="truncate text-[15px] font-semibold text-[var(--color-text-primary)]">
-                            {selectedFilesList.length === 1
-                              ? selectedFilesList[0]!.name
-                              : `${selectedFilesList.length.toLocaleString()} files selected`}
-                          </h2>
+                          <div className="flex items-center gap-1.5">
+                            <h2 className="truncate text-[15px] font-semibold text-[var(--color-text-primary)]">
+                              {selectedFilesList.length === 1
+                                ? selectedFilesList[0]!.name
+                                : `${selectedFilesList.length.toLocaleString()} user files selected`}
+                            </h2>
+                          </div>
                           <div className="selectable truncate font-mono text-[11px] text-[var(--color-text-secondary)]">
                             {selectedFilesList.length === 1
                               ? selectedFilesList[0]!.path
-                              : `${formatOrbitDriveTitle(selectedVolume)} · multiple paths`}
+                              : `${formatOrbitDriveTitle(selectedVolume)} · verified user files`}
                           </div>
                         </div>
                       </div>
@@ -902,6 +1572,10 @@ export function StorageExplorerPage({
                       >
                         Clear
                       </button>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <Badge variant="neutral">User files &middot; Manual selection</Badge>
                     </div>
 
                     {selectedFilesList.length > 1 ? (
@@ -932,7 +1606,7 @@ export function StorageExplorerPage({
                       </div>
                     </div>
 
-                    {/* Free now vs. Estimated free space after removal */}
+                    {/* Free now vs. Estimated free space after removal (neutral lilac projection, never green) */}
                     {cap ? (
                       <div className="space-y-2.5 rounded-[var(--radius-md)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] p-3.5 text-xs tabular-nums">
                         <div className="flex items-center justify-between">
@@ -951,7 +1625,7 @@ export function StorageExplorerPage({
                           />
                           <div
                             style={{ width: `${gainPct}%` }}
-                            className="h-full bg-[var(--color-cleanup-accent)]"
+                            className="h-full bg-[var(--color-accent-text)] opacity-55"
                           />
                         </div>
 
@@ -959,7 +1633,7 @@ export function StorageExplorerPage({
                           <span className="text-[var(--color-text-secondary)]">
                             After deletion (estimated)
                           </span>
-                          <span className="font-semibold text-[var(--color-cleanup-accent)]">
+                          <span className="font-semibold text-[var(--color-accent-text)]">
                             {"\u2248 "}
                             {formatBytesCompact(
                               projectedFreeBytes ?? cap.freeBytes,
@@ -970,20 +1644,6 @@ export function StorageExplorerPage({
                       </div>
                     ) : null}
 
-                    {selectionGameWarning ? (
-                      <div
-                        role="note"
-                        className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--color-warning-banner-border)] bg-[var(--color-warning-banner-bg)] px-3 py-2.5 text-xs font-medium text-[var(--color-warning)]"
-                      >
-                        <TriangleAlert
-                          className="mt-0.5 h-4 w-4 shrink-0"
-                          aria-hidden="true"
-                        />
-                        <span>{selectionGameWarning}</span>
-                      </div>
-                    ) : null}
-
-                    {/* Action stays visible without scrolling (lilac trigger; red is reserved for final confirm dialog) */}
                     <div className="space-y-2">
                       <Button
                         variant="primary"
@@ -1018,13 +1678,230 @@ export function StorageExplorerPage({
                           }
                           className="w-full"
                         >
-                          Show in Explorer
+                          {platformProfile.revealActionLabel}
                         </Button>
                       ) : null}
                     </div>
                   </>
+                ) : focusedFile !== null && volumeId !== null ? (
+                  /* Mode 2: Focused Single File Detail Pane (Read-Only for Protected/Unknown; Explicit Select for Eligible) */
+                  <>
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="flex min-w-0 items-center gap-3">
+                        <span
+                          aria-hidden="true"
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] text-[var(--color-text-secondary)]"
+                        >
+                          {focusedIsProtected ? (
+                            focusedFile.safetyHint?.reasonCode ===
+                              "managed_game_installation" ||
+                            focusedLiveSafety?.reasonCode ===
+                              "managed_game_installation" ? (
+                              <Gamepad2 className="h-5 w-5 text-[var(--color-accent-text)]" />
+                            ) : (
+                              <Lock className="h-5 w-5" />
+                            )
+                          ) : (
+                            <FileText className="h-5 w-5 text-[var(--color-accent-text)]" />
+                          )}
+                        </span>
+                        <div className="min-w-0">
+                          <h2 className="truncate text-[15px] font-semibold text-[var(--color-text-primary)]">
+                            {focusedFile.name}
+                          </h2>
+                          <div className="selectable break-all font-mono text-[11px] text-[var(--color-text-secondary)]">
+                            {focusedFile.path}
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => focusFileForInspection(volumeId, null)}
+                        className="shrink-0 cursor-pointer text-xs font-medium text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+                      >
+                        Close
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {focusedIsProtected ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-primary)]">
+                          <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span>
+                            {focusedLiveSafety?.badgeLabel ??
+                              focusedFile.safetyHint?.badgeLabel ??
+                              "Protected"}
+                          </span>
+                        </span>
+                      ) : focusedIsChecking ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--color-bg-subtle)] px-2.5 py-1 text-[11px] text-[var(--color-text-secondary)]">
+                          <Loader2
+                            className="h-3 w-3 animate-spin"
+                            aria-hidden="true"
+                          />
+                          <span>Checking safety…</span>
+                        </span>
+                      ) : focusedIsLiveEligible ? (
+                        <Badge variant="neutral">
+                          {formatNonProtectedFileBadge(
+                            focusedFile.safetyHint,
+                            focusedLiveSafety,
+                            focusedIsChecking,
+                          )}
+                        </Badge>
+                      ) : (
+                        <Badge variant="warning">
+                          {formatNonProtectedFileBadge(
+                            focusedFile.safetyHint,
+                            focusedLiveSafety,
+                            focusedIsChecking,
+                          )}
+                        </Badge>
+                      )}
+                    </div>
+
+                    <div>
+                      <div className="text-xs text-[var(--color-text-secondary)]">
+                        Measured on-disk size
+                      </div>
+                      <div className="mt-0.5 text-[28px] leading-tight font-bold text-[var(--color-text-primary)] tabular-nums">
+                        {formatBytesCompact(
+                          focusedFile.allocatedBytes,
+                          unitSystem,
+                        )}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[var(--color-text-secondary)] tabular-nums">
+                        Logical size:{" "}
+                        {formatBytes(focusedFile.logicalBytes, unitSystem)}
+                      </div>
+                    </div>
+
+                    {focusedIsChecking ? (
+                      <div
+                        role="status"
+                        className="flex items-center gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] p-3.5 text-xs text-[var(--color-text-secondary)]"
+                      >
+                        <Loader2
+                          className="h-4 w-4 shrink-0 animate-spin text-[var(--color-accent-text)]"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          Checking {platformProfile.osDisplayName} attributes,
+                          hard links, and permissions…
+                        </span>
+                      </div>
+                    ) : !focusedIsLiveEligible ? (
+                      <div
+                        role="note"
+                        data-testid="readonly-file-detail-notice"
+                        className="space-y-2 rounded-[var(--radius-md)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] p-3.5 text-xs"
+                      >
+                        <div className="flex items-center gap-2 font-semibold text-[var(--color-text-primary)]">
+                          <Lock
+                            className="h-4 w-4 shrink-0 text-[var(--color-text-secondary)]"
+                            aria-hidden="true"
+                          />
+                          <span>This file can&rsquo;t be deleted in GRAVITY.</span>
+                        </div>
+                        <p className="leading-relaxed text-[var(--color-text-secondary)]">
+                          {focusedLiveSafety?.detailReason ??
+                            focusedFile.safetyHint?.detailReason ??
+                            "Protected or unverified files are read-only in GRAVITY."}
+                        </p>
+                        {(focusedLiveSafety?.uninstallGuidance ??
+                          focusedFile.safetyHint?.uninstallGuidance) ? (
+                          <p className="rounded-[var(--radius-sm)] border border-[var(--color-warning-banner-border)] bg-[var(--color-warning-banner-bg)] px-2.5 py-2 text-[11px] font-medium text-[var(--color-warning)]">
+                            {focusedLiveSafety?.uninstallGuidance ??
+                              focusedFile.safetyHint?.uninstallGuidance}
+                          </p>
+                        ) : null}
+                        {isManualDeleteSupported &&
+                        focusedIsUnverifiedPersonalFolder &&
+                        focusedParentFolderPath &&
+                        tauriCleanupApi.addVerifiedPersonalRoot ? (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={isVerifyingPersonalFolder}
+                            onClick={() => {
+                              void handleVerifyPersonalFolder(
+                                focusedParentFolderPath,
+                              );
+                            }}
+                            className="w-full"
+                          >
+                            {isVerifyingPersonalFolder
+                              ? "Verifying folder…"
+                              : "Verify parent folder as personal files"}
+                          </Button>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <p className="text-xs text-[var(--color-text-secondary)]">
+                          Verified regular file in a user-controlled folder.
+                          Select it explicitly if you want to remove it.
+                        </p>
+                        <Button
+                          variant="secondary"
+                          size="md"
+                          onClick={() =>
+                            selectSingleFile(volumeId, {
+                              path: focusedFile.path,
+                              name: focusedFile.name,
+                              estimatedBytes: focusedFile.allocatedBytes,
+                              category: focusedFile.category,
+                              safetyHint: focusedFile.safetyHint,
+                            })
+                          }
+                          icon={
+                            <CheckSquare
+                              className="h-4 w-4"
+                              aria-hidden="true"
+                            />
+                          }
+                          className="w-full"
+                        >
+                          Select file for removal
+                        </Button>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          void showInExplorer(volumeId, focusedFile.path, true);
+                        }}
+                        icon={
+                          <FolderOpen
+                            className="h-3.5 w-3.5"
+                            aria-hidden="true"
+                          />
+                        }
+                      >
+                        {platformProfile.revealActionLabel}
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText?.(
+                            focusedFile.path,
+                          );
+                        }}
+                        icon={
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        }
+                      >
+                        Copy path
+                      </Button>
+                    </div>
+                  </>
                 ) : (
-                  /* Current Folder Summary Pane (games.png) */
+                  /* Mode 3: Current Folder Summary Pane */
                   <>
                     <div className="space-y-2.5">
                       <FileOrFolderBadgeIcon
@@ -1115,10 +1992,14 @@ export function StorageExplorerPage({
                         <button
                           type="button"
                           onClick={() => {
-                            selectSingleFile(volumeId, {
+                            focusFileForInspection(volumeId, {
                               path: largestDirectFileInDir.path,
                               name: largestDirectFileInDir.name,
-                              estimatedBytes: largestDirectFileInDir.bytes,
+                              allocatedBytes: largestDirectFileInDir.bytes,
+                              logicalBytes:
+                                largestDirectFileInDir.logicalBytes,
+                              category: largestDirectFileInDir.category,
+                              safetyHint: largestDirectFileInDir.safetyHint,
                             });
                             if (scanId !== null) {
                               void revealItemInTable(
@@ -1147,7 +2028,46 @@ export function StorageExplorerPage({
                       </div>
                     ) : null}
 
-                    {listing ? (
+                    {currentFolderCanVerifyAsPersonal &&
+                    listing &&
+                    tauriCleanupApi.addVerifiedPersonalRoot ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={isVerifyingPersonalFolder}
+                        onClick={() => {
+                          void handleVerifyPersonalFolder(listing.currentPath);
+                        }}
+                        className="w-full"
+                      >
+                        {isVerifyingPersonalFolder
+                          ? "Verifying folder…"
+                          : "Verify folder as personal files"}
+                      </Button>
+                    ) : null}
+
+                    {isReadOnlyProtectedView ? (
+                      <div
+                        role="note"
+                        data-testid="readonly-protected-view-summary"
+                        className="space-y-1.5 rounded-[var(--radius-md)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] p-3.5 text-xs"
+                      >
+                        <div className="flex items-center gap-2 font-semibold text-[var(--color-text-primary)]">
+                          <Lock
+                            className="h-4 w-4 shrink-0 text-[var(--color-text-secondary)]"
+                            aria-hidden="true"
+                          />
+                          <span>Read-only protected view</span>
+                        </div>
+                        <p className="leading-relaxed text-[var(--color-text-secondary)]">
+                          Operating system, installed application, and managed
+                          game files are shown for accurate disk accounting and
+                          cannot be selected or deleted in GRAVITY.
+                        </p>
+                      </div>
+                    ) : null}
+
+                    {listing && !isReadOnlyProtectedView ? (
                       <Button
                         variant="secondary"
                         size="sm"
@@ -1166,7 +2086,7 @@ export function StorageExplorerPage({
                         }
                         className="w-full"
                       >
-                        Show in Explorer
+                        {platformProfile.revealActionLabel}
                       </Button>
                     ) : null}
                   </>
@@ -1175,7 +2095,7 @@ export function StorageExplorerPage({
             </aside>
           </div>
         ) : (
-          /* Older Saved Phase 02 Summary-Only Fallback */
+          /* Older Saved Summary-Only Fallback */
           <Card className="space-y-3.5">
             <div
               role="status"
@@ -1334,7 +2254,7 @@ export function StorageExplorerPage({
       {usableScanSummary ? (
         <details className="rounded-[var(--radius-md)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3 text-xs text-[var(--color-text-secondary)]">
           <summary className="cursor-pointer font-medium text-[var(--color-text-primary)] select-none">
-            Details · Windows used-space comparison &amp; skipped paths
+            Details &middot; Windows used-space comparison &amp; skipped paths
           </summary>
           <div className="mt-3 space-y-3 border-t border-[var(--color-border-subtle)] pt-3">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">

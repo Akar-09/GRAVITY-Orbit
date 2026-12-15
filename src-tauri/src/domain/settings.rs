@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::domain::platform::PlatformCapabilities;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppearanceMode {
@@ -211,4 +213,6 @@ pub struct AppInfo {
     pub schema_version: i64,
     pub os_platform: String,
     pub telemetry_enabled: bool,
+    #[serde(default)]
+    pub capabilities: Option<PlatformCapabilities>,
 }

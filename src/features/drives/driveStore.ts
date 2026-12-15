@@ -1,6 +1,7 @@
 import { create, type StoreApi, type UseBoundStore } from "zustand";
 import { normalizeIpcError } from "../../services/ipc/client";
 import { type DrivesService, tauriDrivesApi } from "../../services/ipc/drivesApi";
+import { isPrimarySystemVolume } from "../../services/platform/platform";
 import type {
   HistoryRange,
   VolumeInfo,
@@ -43,11 +44,11 @@ function pickInitialVolume(
       return existing;
     }
   }
-  const cDrive = volumes.find(
-    (v) => v.driveLetter?.toUpperCase() === "C" && v.status === "ready",
+  const primaryRoot = volumes.find(
+    (v) => isPrimarySystemVolume(v) && v.status === "ready",
   );
-  if (cDrive) {
-    return cDrive;
+  if (primaryRoot) {
+    return primaryRoot;
   }
   const firstReady = volumes.find((v) => v.status === "ready");
   return firstReady ?? volumes[0] ?? null;

@@ -3,6 +3,8 @@ import {
   NAV_ITEMS,
   normalizeOrbitPage,
 } from "../../features/navigation/navigationStore";
+import { useSettingsStore } from "../../features/settings/settingsStore";
+import { resolvePlatformProfile } from "../../services/platform/platform";
 import type { VolumeInfo } from "../../types/drive";
 import type { PageId } from "../../types/navigation";
 import type { UserSettings } from "../../types/settings";
@@ -32,6 +34,8 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const normalizedActive = normalizeOrbitPage(activePage);
+  const appInfo = useSettingsStore((s) => s.appInfo);
+  const platformProfile = resolvePlatformProfile(appInfo);
 
   // Sync theme attribute onto <html> so modals/scrollbars reflect Dark vs Light immediately
   useEffect(() => {
@@ -64,7 +68,15 @@ export function AppShell({
         }
       }
 
-      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+      const isAltCombo =
+        event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+      const isMacCmdCombo =
+        platformProfile.osFamily === "macos" &&
+        event.metaKey &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.shiftKey;
+      if (!isAltCombo && !isMacCmdCombo) {
         return;
       }
       const index = Number.parseInt(event.key, 10) - 1;
@@ -79,7 +91,7 @@ export function AppShell({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onSelectPage, onEscapeCancelActiveWork]);
+  }, [onSelectPage, onEscapeCancelActiveWork, platformProfile.osFamily]);
 
   const isMyDrivePage = normalizedActive === "overview";
 

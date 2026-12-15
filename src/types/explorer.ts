@@ -1,4 +1,29 @@
+import type { FileSafetyClass, FileSafetyReasonCode } from "./cleanup";
 import type { SkipReason } from "./scan";
+
+export type LargestFilesScope =
+  | "user_files"
+  | "all_files"
+  | "system_and_protected";
+
+export type ScannedFileGroup =
+  | "personal_candidate"
+  | "temporary_candidate"
+  | "protected"
+  | "check_required";
+
+export interface ScannedSafetyHint {
+  readonly group?: ScannedFileGroup | undefined;
+  readonly safetyClass: FileSafetyClass;
+  readonly reasonCode: FileSafetyReasonCode;
+  readonly isStructurallyProtected: boolean;
+  readonly badgeLabel: string;
+  readonly detailHeadline: string;
+  readonly detailReason: string;
+  readonly uninstallGuidance: string | null;
+  readonly installedGame: string | null;
+  readonly launcherLabel: string | null;
+}
 
 export type FileCategory =
   | "videos"
@@ -120,6 +145,7 @@ export interface TreemapTile {
   readonly filesCount: number;
   readonly foldersCount: number;
   readonly skippedCount: number;
+  readonly safetyHint?: ScannedSafetyHint | null | undefined;
 }
 
 export interface ExplorerItemRow {
@@ -135,6 +161,7 @@ export interface ExplorerItemRow {
   readonly filesCount: number;
   readonly foldersCount: number;
   readonly skippedCount: number;
+  readonly safetyHint?: ScannedSafetyHint | null | undefined;
 }
 
 export interface ExplorerListingRequest {
@@ -178,6 +205,7 @@ export interface ExplorerListingResponse {
 export interface LargestFilesRequest {
   readonly volumeId: string;
   readonly scanId: string;
+  readonly scope?: LargestFilesScope;
   readonly categoryFilter?: FileCategory | null;
   readonly limit?: number;
 }
@@ -192,13 +220,19 @@ export interface LargestFileItem {
   readonly extension: string | null;
   readonly allocatedBytes: number;
   readonly logicalBytes: number;
+  readonly safetyHint?: ScannedSafetyHint | undefined;
 }
 
 export interface LargestFilesResponse {
   readonly scanId: string;
   readonly volumeId: string;
+  readonly scope?: LargestFilesScope | undefined;
   readonly items: readonly LargestFileItem[];
   readonly totalFilesScanned: number;
+  readonly userFilesMatched?: number | undefined;
+  readonly protectedFilesMatched?: number | undefined;
+  readonly tempFilesMatched?: number | undefined;
+  readonly unverifiedFilesMatched?: number | undefined;
 }
 
 export interface ShowInExplorerRequest {

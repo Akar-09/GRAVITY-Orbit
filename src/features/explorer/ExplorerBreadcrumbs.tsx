@@ -1,6 +1,8 @@
 import { ArrowUp, ChevronRight, FolderOpen, HardDrive } from "lucide-react";
 import { Button } from "../../components/ui/Button";
+import { useSettingsStore } from "../../features/settings/settingsStore";
 import { formatBytes, formatExactBytes } from "../../services/format/bytes";
+import { resolvePlatformProfile } from "../../services/platform/platform";
 import type { BreadcrumbSegment } from "../../types/explorer";
 import type { UnitSystem } from "../../types/settings";
 
@@ -29,6 +31,9 @@ export function ExplorerBreadcrumbs({
   unitSystem,
   onNavigateDir,
 }: ExplorerBreadcrumbsProps) {
+  const appInfo = useSettingsStore((s) => s.appInfo);
+  const platformProfile = resolvePlatformProfile(appInfo);
+
   return (
     <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[var(--radius-sm)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-3 py-2">
       <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -37,7 +42,7 @@ export function ExplorerBreadcrumbs({
           size="sm"
           disabled={parentDirId === null || isLoading}
           aria-label="Go to parent folder"
-          title="Go to parent folder (Alt+Up)"
+          title={`Go to parent folder (${platformProfile.parentFolderShortcut})`}
           onClick={() => {
             if (parentDirId !== null) {
               onNavigateDir(parentDirId);

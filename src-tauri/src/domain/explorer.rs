@@ -1,7 +1,52 @@
 use serde::{Deserialize, Serialize};
 
+use crate::domain::cleanup::{FileSafetyClass, FileSafetyReasonCode};
 use crate::domain::file_category::FileCategory;
 use crate::domain::scan::SkipReason;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LargestFilesScope {
+    /// Default view: ordinary user-controlled files for manual review (excludes OS, boot/EFI,
+    /// paging/hibernation, Program Files, ProgramData, AppData packages/state, managed games,
+    /// other users' profiles, and GRAVITY data).
+    #[default]
+    UserFiles,
+    /// Full disk-accounting view across all indexed files (read-only for protected entries).
+    AllFiles,
+    /// Read-only view of operating system, installed software, game, and protected files.
+    SystemAndProtected,
+}
+
+/// Distinct scan-tree bucket separating personal user candidates, temporary-file candidates,
+/// positively protected system/app/game files, and unclassified `Check required` entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScannedFileGroup {
+    PersonalCandidate,
+    TemporaryCandidate,
+    Protected,
+    CheckRequired,
+}
+
+/// Structural safety classification derived from the central safety policy for scan-tree rows.
+/// Never grants destructive eligibility on its own (UI destructive controls still require live
+/// `inspect_files_safety` confirmation), while separating protected system/app/game entries from
+/// temporary candidates and unverified paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedSafetyHint {
+    pub safety_class: FileSafetyClass,
+    pub reason_code: FileSafetyReasonCode,
+    pub group: ScannedFileGroup,
+    pub is_structurally_protected: bool,
+    pub badge_label: String,
+    pub detail_headline: String,
+    pub detail_reason: String,
+    pub uninstall_guidance: Option<String>,
+    pub installed_game: Option<String>,
+    pub launcher_label: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -79,6 +124,8 @@ pub struct ExplorerItemRow {
     pub files_count: u64,
     pub folders_count: u64,
     pub skipped_count: u64,
+    #[serde(default)]
+    pub safety_hint: Option<ScannedSafetyHint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +188,8 @@ pub struct LargestFilesRequest {
     pub volume_id: String,
     pub scan_id: String,
     #[serde(default)]
+    pub scope: LargestFilesScope,
+    #[serde(default)]
     pub category_filter: Option<FileCategory>,
     #[serde(default = "default_largest_files_limit")]
     pub limit: usize,
@@ -162,6 +211,7 @@ pub struct LargestFileItem {
     pub extension: Option<String>,
     pub allocated_bytes: u64,
     pub logical_bytes: u64,
+    pub safety_hint: ScannedSafetyHint,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,8 +219,15 @@ pub struct LargestFileItem {
 pub struct LargestFilesResponse {
     pub scan_id: String,
     pub volume_id: String,
+    pub scope: LargestFilesScope,
     pub items: Vec<LargestFileItem>,
     pub total_files_scanned: u64,
+    pub user_files_matched: u64,
+    pub protected_files_matched: u64,
+    #[serde(default)]
+    pub temp_files_matched: u64,
+    #[serde(default)]
+    pub unverified_files_matched: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

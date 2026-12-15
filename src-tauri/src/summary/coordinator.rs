@@ -85,6 +85,10 @@ impl SummaryCoordinator {
         })
     }
 
+    pub fn is_secret_store_available(&self) -> bool {
+        self.secret_store.is_available()
+    }
+
     fn issue_one_time_approval_token(&self, now_millis: i64) -> String {
         let seq = self.next_approval_seq.fetch_add(1, Ordering::Relaxed);
         let mut hasher = RandomState::new().build_hasher();
@@ -651,6 +655,9 @@ mod tests {
             unavailable_reason: None,
             status_message: None,
             observed_at: observed_at.into(),
+            container_id: None,
+            capacity_note: None,
+            is_case_sensitive: None,
         }
     }
 

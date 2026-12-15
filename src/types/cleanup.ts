@@ -13,6 +13,8 @@ export type CleanupRuleId =
   | "installer_unpack_temp"
   | "squirrel_updater_temp"
   | "guid_scratch_temp"
+  | "posix_mktemp_file"
+  | "posix_browser_scratch_temp"
   | "user_temp_stale"
   | "explicit_temp_extension"
   | "rust_cargo_target"
@@ -36,6 +38,20 @@ export interface CleanupScopeRoot {
 export type CleanupPreviewMode = "folder_scopes" | "drive_scan";
 
 export type CleanupScanOutcome = "completed" | "partial" | "cancelled";
+
+export type CleanupConfirmationOperation =
+  | "quarantine_move"
+  | "permanent_delete";
+
+export interface CleanupConfirmationSummary {
+  readonly confirmationId: string;
+  readonly previewId: string;
+  readonly volumeId: string;
+  readonly operation: CleanupConfirmationOperation;
+  readonly approvedCandidateIds: readonly string[];
+  readonly totalAllocatedBytes: number;
+  readonly expiresInSecs: number;
+}
 
 export type CleanupSkipReason =
   | "protected_system_location"
@@ -194,6 +210,7 @@ export type RestoreConflictKind =
   | "destination_already_exists"
   | "parent_directory_missing"
   | "unsafe_reparse_ancestor"
+  | "protected_destination"
   | "source_volume_unavailable"
   | "insufficient_space"
   | "payload_missing";
@@ -234,15 +251,81 @@ export type DeleteItemSkipReason =
   | "cancelled"
   | "io_error";
 
+export type FileSafetyClass =
+  | "recognized_temporary_file"
+  | "ordinary_eligible_user_file"
+  | "protected"
+  | "unknown_or_unverified";
+
+export type FileSafetyReasonCode =
+  | "documented_temp_rule"
+  | "approved_user_location"
+  | "windows_os_or_boot"
+  | "paging_or_hibernation_file"
+  | "system_volume_metadata"
+  | "registry_or_credential_store"
+  | "installed_application_or_runtime"
+  | "managed_game_installation"
+  | "gravity_application_data"
+  | "other_user_profile"
+  | "system_attribute_protected"
+  | "read_only_attribute"
+  | "locked_or_in_use"
+  | "multiple_hard_links"
+  | "reparse_or_symlink"
+  | "cloud_placeholder"
+  | "directory_not_allowed"
+  | "permission_denied"
+  | "malformed_or_alias_path"
+  | "outside_selected_volume"
+  | "not_found"
+  | "unverified_personal_location"
+  | "unverified_identity_or_role"
+  | "volume_unavailable_or_stale";
+
+export interface FileSafetyInspectionItem {
+  readonly requestedPath: string;
+  readonly normalizedPathKey: string;
+  readonly canonicalPath: string | null;
+  readonly safetyClass: FileSafetyClass;
+  readonly reasonCode: FileSafetyReasonCode;
+  readonly canManualDelete: boolean;
+  readonly canAutoCleanup: boolean;
+  readonly canQuarantine: boolean;
+  readonly badgeLabel: string;
+  readonly detailHeadline: string;
+  readonly detailReason: string;
+  readonly uninstallGuidance: string | null;
+  readonly installedGame: string | null;
+  readonly launcherLabel: string | null;
+  readonly allocatedBytes: number;
+  readonly logicalBytes: number;
+  readonly hardlinkCount: number;
+  readonly isInUse: boolean;
+  readonly isReadonly: boolean;
+}
+
+export interface BatchSafetyInspectionResponse {
+  readonly volumeId: string;
+  readonly inspectedAt: string;
+  readonly items: readonly FileSafetyInspectionItem[];
+}
+
 export type ManualDeleteBlockReason =
   | "permission_denied"
   | "system_critical"
+  | "installed_app_or_game"
+  | "other_user_profile"
   | "gravity_data"
+  | "locked_or_in_use"
+  | "multiple_hard_links"
+  | "malformed_or_alias_path"
   | "directory_not_allowed"
   | "reparse_or_symlink"
   | "cloud_placeholder"
   | "not_found"
   | "outside_volume"
+  | "unverified_location"
   | "unverified_identity"
   | "io_error";
 
@@ -253,10 +336,14 @@ export interface ManualDeleteTargetInspection {
   readonly logicalBytes: number;
   readonly allocatedBytes: number;
   readonly canRemove: boolean;
+  readonly safetyClass?: FileSafetyClass | undefined;
+  readonly reasonCode?: FileSafetyReasonCode | undefined;
+  readonly badgeLabel?: string | undefined;
   readonly isCurrentlyInUse: boolean;
   readonly hasMultipleHardlinks: boolean;
   readonly blockReason: ManualDeleteBlockReason | null;
   readonly blockMessage: string | null;
+  readonly uninstallGuidance?: string | null | undefined;
   readonly installedGame: string | null;
 }
 
@@ -266,6 +353,8 @@ export interface ManualDeleteInspectionSummary {
   readonly driveDisplayName: string;
   readonly mountPoint: string;
   readonly targets: readonly ManualDeleteTargetInspection[];
+  readonly eligibleTargets?: readonly ManualDeleteTargetInspection[] | undefined;
+  readonly excludedTargets?: readonly ManualDeleteTargetInspection[] | undefined;
   readonly removableCount: number;
   readonly blockedCount: number;
   readonly totalEstimatedBytes: number;
@@ -304,12 +393,22 @@ export interface PermanentDeleteReport {
   readonly itemOutcomes: readonly DeletedFileOutcome[];
 }
 
+export interface VerifiedPersonalRoot {
+  readonly rootId: string;
+  readonly volumeId: string;
+  readonly rootPath: string;
+  readonly label: string;
+  readonly addedAt: string;
+  readonly isAvailable: boolean;
+}
+
 export interface CleanupOverviewSnapshot {
   readonly selectedVolumeId: string | null;
   readonly suggestedUserTempPath: string | null;
   readonly staleBuildDays: number;
   readonly quarantineVault: QuarantineVaultStatus;
   readonly scopes: readonly CleanupScopeRoot[];
+  readonly verifiedPersonalRoots?: readonly VerifiedPersonalRoot[] | undefined;
   readonly quarantineItems: readonly QuarantineItemRecord[];
   readonly latestBatch: CleanupBatchReport | null;
   readonly latestDeleteReport: PermanentDeleteReport | null;

@@ -45,6 +45,26 @@ export interface UserSettings {
   readonly aiModelName: string;
 }
 
+export type HostOsFamily = "windows" | "linux" | "macos";
+
+export interface PlatformCapabilities {
+  readonly osFamily: HostOsFamily;
+  readonly arch: string;
+  readonly pathSeparator: string;
+  readonly defaultCaseSensitivePaths: boolean;
+  readonly supportsVerifiedManualDelete: boolean;
+  readonly supportsVerifiedCleanupDelete: boolean;
+  readonly supportsVerifiedQuarantine: boolean;
+  readonly supportsReadOnlyCleanupInspection: boolean;
+  readonly supportsSystemTray: boolean;
+  readonly supportsSecureAiKeyStore: boolean;
+  readonly osDisplayName: string;
+  readonly fileManagerName: string;
+  readonly revealActionLabel: string;
+  readonly trashName: string;
+  readonly destructiveReadOnlyReason: string | null;
+}
+
 export interface AppInfo {
   readonly appName: string;
   readonly tagline: string;
@@ -55,6 +75,7 @@ export interface AppInfo {
   readonly schemaVersion: number;
   readonly osPlatform: string;
   readonly telemetryEnabled: false;
+  readonly capabilities?: PlatformCapabilities | null | undefined;
 }
 
 export const DEFAULT_MONITORING_INTERVAL_SECS = 900;

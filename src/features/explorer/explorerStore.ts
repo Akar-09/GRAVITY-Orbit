@@ -10,6 +10,7 @@ import type {
   ExplorerSortField,
   FileCategory,
   LargestFileItem,
+  LargestFilesScope,
   SortDirection,
 } from "../../types/explorer";
 import type { GravityIpcError } from "../../types/ipc";
@@ -71,9 +72,14 @@ export type ExplorerBrowseMode = "folders" | "largest_files";
 
 export interface LargestFilesView {
   readonly scanId: string;
+  readonly scope: LargestFilesScope;
   readonly categoryFilter: FileCategory | null;
   readonly items: readonly LargestFileItem[];
   readonly totalFilesScanned: number;
+  readonly userFilesMatched: number;
+  readonly protectedFilesMatched: number;
+  readonly tempFilesMatched?: number | undefined;
+  readonly unverifiedFilesMatched?: number | undefined;
   readonly isLoading: boolean;
   readonly error: GravityIpcError | null;
 }
@@ -92,6 +98,7 @@ export interface ExplorerStoreState {
     scanId: string,
     categoryFilter?: FileCategory | null,
     limit?: number,
+    scope?: LargestFilesScope,
   ) => Promise<void>;
   openDirectoryAndReveal: (
     volumeId: string,
@@ -350,37 +357,45 @@ export function createExplorerStore(
       scanId,
       categoryFilter = null,
       limit = 100,
+      scope = "user_files",
     ) => {
       if (!api.getLargestFiles) {
         return;
       }
       const nextSeq = (get().largestSeqByVolume[volumeId] ?? 0) + 1;
-      set((state) => ({
-        largestSeqByVolume: {
-          ...state.largestSeqByVolume,
-          [volumeId]: nextSeq,
-        },
-        largestFilesByVolume: {
-          ...state.largestFilesByVolume,
-          [volumeId]: {
-            scanId,
-            categoryFilter,
-            items:
-              state.largestFilesByVolume[volumeId]?.scanId === scanId
-                ? state.largestFilesByVolume[volumeId]!.items
-                : [],
-            totalFilesScanned:
-              state.largestFilesByVolume[volumeId]?.totalFilesScanned ?? 0,
-            isLoading: true,
-            error: null,
+      set((state) => {
+        const prev = state.largestFilesByVolume[volumeId];
+        const sameContext =
+          prev?.scanId === scanId && prev?.scope === scope;
+        return {
+          largestSeqByVolume: {
+            ...state.largestSeqByVolume,
+            [volumeId]: nextSeq,
           },
-        },
-      }));
+          largestFilesByVolume: {
+            ...state.largestFilesByVolume,
+            [volumeId]: {
+              scanId,
+              scope,
+              categoryFilter,
+              items: sameContext ? prev.items : [],
+              totalFilesScanned: prev?.totalFilesScanned ?? 0,
+              userFilesMatched: prev?.userFilesMatched ?? 0,
+              protectedFilesMatched: prev?.protectedFilesMatched ?? 0,
+              tempFilesMatched: prev?.tempFilesMatched ?? 0,
+              unverifiedFilesMatched: prev?.unverifiedFilesMatched ?? 0,
+              isLoading: true,
+              error: null,
+            },
+          },
+        };
+      });
 
       try {
         const res = await api.getLargestFiles({
           volumeId,
           scanId,
+          scope,
           categoryFilter,
           limit,
         });
@@ -392,9 +407,14 @@ export function createExplorerStore(
             ...state.largestFilesByVolume,
             [volumeId]: {
               scanId: res.scanId,
+              scope: res.scope ?? scope,
               categoryFilter,
               items: res.items,
               totalFilesScanned: res.totalFilesScanned,
+              userFilesMatched: res.userFilesMatched ?? res.items.length,
+              protectedFilesMatched: res.protectedFilesMatched ?? 0,
+              tempFilesMatched: res.tempFilesMatched ?? 0,
+              unverifiedFilesMatched: res.unverifiedFilesMatched ?? 0,
               isLoading: false,
               error: null,
             },
@@ -409,9 +429,12 @@ export function createExplorerStore(
             ...state.largestFilesByVolume,
             [volumeId]: {
               scanId,
+              scope,
               categoryFilter,
               items: [],
               totalFilesScanned: 0,
+              userFilesMatched: 0,
+              protectedFilesMatched: 0,
               isLoading: false,
               error: normalizeIpcError(err),
             },

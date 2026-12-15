@@ -4,6 +4,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::platform::{
+    is_same_or_descendant_key, normalize_path_key_for_os, path_keys_overlap, strip_root_path_key,
+    FileObjectId, HostOsFamily,
+};
 use crate::domain::runway::RunwayForecast;
 use crate::domain::settings::UnitSystem;
 
@@ -72,6 +76,8 @@ pub enum CleanupRuleId {
     InstallerUnpackTemp,
     SquirrelUpdaterTemp,
     GuidScratchTemp,
+    PosixMktempFile,
+    PosixBrowserScratchTemp,
     // Legacy rule IDs retained strictly for deserializing historical Quarantine Vault rows in SQLite
     UserTempStale,
     ExplicitTempExtension,
@@ -92,6 +98,8 @@ impl CleanupRuleId {
             Self::InstallerUnpackTemp => "installer_unpack_temp",
             Self::SquirrelUpdaterTemp => "squirrel_updater_temp",
             Self::GuidScratchTemp => "guid_scratch_temp",
+            Self::PosixMktempFile => "posix_mktemp_file",
+            Self::PosixBrowserScratchTemp => "posix_browser_scratch_temp",
             Self::UserTempStale => "user_temp_stale",
             Self::ExplicitTempExtension => "explicit_temp_extension",
             Self::RustCargoTarget => "rust_cargo_target",
@@ -111,6 +119,8 @@ impl CleanupRuleId {
             "installer_unpack_temp" => Self::InstallerUnpackTemp,
             "squirrel_updater_temp" => Self::SquirrelUpdaterTemp,
             "guid_scratch_temp" => Self::GuidScratchTemp,
+            "posix_mktemp_file" => Self::PosixMktempFile,
+            "posix_browser_scratch_temp" => Self::PosixBrowserScratchTemp,
             "user_temp_stale" => Self::UserTempStale,
             "rust_cargo_target" => Self::RustCargoTarget,
             "web_bundler_cache" => Self::WebBundlerCache,
@@ -129,7 +139,7 @@ pub enum CandidateFingerprint {
         logical_bytes: u64,
         modified_time_100ns: u64,
         creation_time_100ns: u64,
-        file_id: Option<(u32, u64)>,
+        file_id: Option<FileObjectId>,
         hardlink_count: u32,
     },
     Directory {
@@ -138,7 +148,7 @@ pub enum CandidateFingerprint {
         total_logical_bytes: u64,
         max_modified_time_100ns: u64,
         root_creation_time_100ns: u64,
-        root_file_id: Option<(u32, u64)>,
+        root_file_id: Option<FileObjectId>,
     },
 }
 
@@ -218,6 +228,25 @@ pub struct CleanupCandidate {
     pub has_shared_hardlinks: bool,
     #[serde(default)]
     pub can_permanent_delete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupConfirmationOperation {
+    QuarantineMove,
+    PermanentDelete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupConfirmationSummary {
+    pub confirmation_id: String,
+    pub preview_id: String,
+    pub volume_id: String,
+    pub operation: CleanupConfirmationOperation,
+    pub approved_candidate_ids: Vec<String>,
+    pub total_allocated_bytes: u64,
+    pub expires_in_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +446,7 @@ pub enum RestoreConflictKind {
     DestinationAlreadyExists,
     ParentDirectoryMissing,
     UnsafeReparseAncestor,
+    ProtectedDestination,
     SourceVolumeUnavailable,
     InsufficientSpace,
     PayloadMissing,
@@ -465,17 +495,106 @@ pub enum DeleteItemSkipReason {
     IoError,
 }
 
+/// Central authoritative file-safety state shared across scan presentation, live inspection,
+/// manual permanent deletion, automatic temp cleanup, and Quarantine moves/restores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSafetyClass {
+    /// Satisfies one of GRAVITY's 6 documented `(name + known temp location)` rules and live checks.
+    /// May appear in Cleanup (always starts unchecked).
+    RecognizedTemporaryFile,
+    /// Verified regular user file inside an approved user-controlled location that passed live
+    /// identity, attribute, single-hardlink, lock, and Windows DELETE permission checks.
+    /// Eligible ONLY for explicit manual selection and confirmation; never suggested automatically.
+    OrdinaryEligibleUserFile,
+    /// Protected operating system, boot/EFI/recovery, paging/hibernation, registry/security,
+    /// installed application/runtime, managed game installation, system-attribute, read-only,
+    /// multi-hardlink, reparse/cloud, other user's profile, or GRAVITY application file.
+    /// Strictly read-only across every route with zero destructive affordances.
+    Protected,
+    /// Uninspected, locked/in-use, vanished, inaccessible, ambiguous role, or failed identity query.
+    /// Fails closed (read-only, zero destructive affordances, zero removable bytes).
+    UnknownOrUnverified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSafetyReasonCode {
+    DocumentedTempRule,
+    ApprovedUserLocation,
+    WindowsOsOrBoot,
+    PagingOrHibernationFile,
+    SystemVolumeMetadata,
+    RegistryOrCredentialStore,
+    InstalledApplicationOrRuntime,
+    ManagedGameInstallation,
+    GravityApplicationData,
+    OtherUserProfile,
+    SystemAttributeProtected,
+    ReadOnlyAttribute,
+    LockedOrInUse,
+    MultipleHardLinks,
+    ReparseOrSymlink,
+    CloudPlaceholder,
+    DirectoryNotAllowed,
+    PermissionDenied,
+    MalformedOrAliasPath,
+    OutsideSelectedVolume,
+    NotFound,
+    UnverifiedPersonalLocation,
+    UnverifiedIdentityOrRole,
+    VolumeUnavailableOrStale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSafetyInspectionItem {
+    pub requested_path: String,
+    pub normalized_path_key: String,
+    pub canonical_path: Option<String>,
+    pub safety_class: FileSafetyClass,
+    pub reason_code: FileSafetyReasonCode,
+    pub can_manual_delete: bool,
+    pub can_auto_cleanup: bool,
+    pub can_quarantine: bool,
+    pub badge_label: String,
+    pub detail_headline: String,
+    pub detail_reason: String,
+    pub uninstall_guidance: Option<String>,
+    pub installed_game: Option<String>,
+    pub launcher_label: Option<String>,
+    pub allocated_bytes: u64,
+    pub logical_bytes: u64,
+    pub hardlink_count: u32,
+    pub is_in_use: bool,
+    pub is_readonly: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSafetyInspectionResponse {
+    pub volume_id: String,
+    pub inspected_at: String,
+    pub items: Vec<FileSafetyInspectionItem>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManualDeleteBlockReason {
     PermissionDenied,
     SystemCritical,
+    InstalledAppOrGame,
+    OtherUserProfile,
     GravityData,
+    LockedOrInUse,
+    MultipleHardLinks,
+    MalformedOrAliasPath,
     DirectoryNotAllowed,
     ReparseOrSymlink,
     CloudPlaceholder,
     NotFound,
     OutsideVolume,
+    UnverifiedLocation,
     UnverifiedIdentity,
     IoError,
 }
@@ -489,10 +608,14 @@ pub struct ManualDeleteTargetInspection {
     pub logical_bytes: u64,
     pub allocated_bytes: u64,
     pub can_remove: bool,
+    pub safety_class: FileSafetyClass,
+    pub reason_code: FileSafetyReasonCode,
+    pub badge_label: String,
     pub is_currently_in_use: bool,
     pub has_multiple_hardlinks: bool,
     pub block_reason: Option<ManualDeleteBlockReason>,
     pub block_message: Option<String>,
+    pub uninstall_guidance: Option<String>,
     pub installed_game: Option<String>,
 }
 
@@ -504,6 +627,8 @@ pub struct ManualDeleteInspectionSummary {
     pub drive_display_name: String,
     pub mount_point: String,
     pub targets: Vec<ManualDeleteTargetInspection>,
+    pub eligible_targets: Vec<ManualDeleteTargetInspection>,
+    pub excluded_targets: Vec<ManualDeleteTargetInspection>,
     pub removable_count: usize,
     pub blocked_count: usize,
     pub total_estimated_bytes: u64,
@@ -546,6 +671,17 @@ pub struct PermanentDeleteReport {
     pub item_outcomes: Vec<DeletedFileOutcome>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedPersonalRoot {
+    pub root_id: String,
+    pub volume_id: String,
+    pub root_path: String,
+    pub label: String,
+    pub added_at: String,
+    pub is_available: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CleanupOverviewSnapshot {
@@ -554,6 +690,8 @@ pub struct CleanupOverviewSnapshot {
     pub stale_build_days: u64,
     pub quarantine_vault: QuarantineVaultStatus,
     pub scopes: Vec<CleanupScopeRoot>,
+    #[serde(default)]
+    pub verified_personal_roots: Vec<VerifiedPersonalRoot>,
     pub quarantine_items: Vec<QuarantineItemRecord>,
     pub latest_batch: Option<CleanupBatchReport>,
     #[serde(default)]
@@ -593,11 +731,15 @@ pub fn validate_user_scope_path_policy(
         );
     }
 
-    let rel_after_mount = cand_norm
-        .strip_prefix(&mount_norm)
-        .unwrap_or(&cand_norm)
-        .trim_start_matches('\\');
-    let first_seg = rel_after_mount.split('\\').next().unwrap_or("");
+    let rel_after_mount = strip_root_path_key(&cand_norm, &mount_norm).unwrap_or(&cand_norm);
+    let segs: Vec<&str> = rel_after_mount
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let first_seg_lower = segs
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
 
     const PROTECTED_TOP_DIRS: &[&str] = &[
         "windows",
@@ -610,23 +752,51 @@ pub fn validate_user_scope_path_policy(
         "perflogs",
         "boot",
         "efi",
+        "system",
+        "library",
+        "applications",
+        "cores",
+        "bin",
+        "sbin",
+        "usr",
+        "lib",
+        "lib32",
+        "lib64",
+        "libx32",
+        "etc",
+        "dev",
+        "proc",
+        "sys",
+        "run",
+        "snap",
+        "root",
+        "lost+found",
     ];
-    if PROTECTED_TOP_DIRS.contains(&first_seg) {
+    if PROTECTED_TOP_DIRS.contains(&first_seg_lower.as_str()) {
         return Err(format!(
-            "Protected Windows or system directory ('{}') cannot be added to Cleanup.",
+            "Protected operating system directory ('{}') cannot be added to Cleanup.",
             candidate_root.display()
         ));
     }
 
-    // Also block choosing C:\Users or C:\Users\<user> directly as a whole-profile root while
-    // allowing subfolders inside the profile such as AppData\Local\Temp or source\repos.
-    let segs: Vec<&str> = rel_after_mount
-        .split('\\')
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segs.first() == Some(&"users") && segs.len() <= 2 {
+    // Block `/var` and `/private` except explicit `/var/tmp` and `/private/tmp`
+    if first_seg_lower == "var" && segs.get(1).copied() != Some("tmp") {
+        return Err(format!(
+            "Protected system directory ('{}') cannot be added to Cleanup.",
+            candidate_root.display()
+        ));
+    }
+    if first_seg_lower == "private" && segs.get(1).copied() != Some("tmp") {
+        return Err(format!(
+            "Protected macOS system directory ('{}') cannot be added to Cleanup.",
+            candidate_root.display()
+        ));
+    }
+
+    // Block choosing Users/home or an entire user profile root directly while allowing specific subfolders.
+    if matches!(first_seg_lower.as_str(), "users" | "home") && segs.len() <= 2 {
         return Err(
-            "Choose a specific subfolder inside your user profile (for example AppData\\Local\\Temp or a workspace folder) rather than the entire Users/profile root.".into(),
+            "Choose a specific subfolder inside your user profile (such as a Temp or workspace folder) rather than the entire user profile root.".into(),
         );
     }
 
@@ -634,41 +804,19 @@ pub fn validate_user_scope_path_policy(
 }
 
 pub fn normalize_win_path_key(p: &Path) -> String {
-    let raw = p.to_string_lossy();
-    let trimmed_ext = raw
-        .strip_prefix(r"\\?\UNC\")
-        .map(|rest| format!(r"\\{rest}"))
-        .or_else(|| raw.strip_prefix(r"\\?\").map(|s| s.to_string()))
-        .unwrap_or_else(|| raw.into_owned());
-    let unified = trimmed_ext.replace('/', "\\");
-    unified.trim_end_matches('\\').to_ascii_lowercase()
+    normalize_path_key_for_os(p, HostOsFamily::current())
 }
 
 pub fn path_key_overlaps(a: &str, b: &str) -> bool {
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a == b {
-        return true;
-    }
-    let a_prefix = format!("{a}\\");
-    let b_prefix = format!("{b}\\");
-    b.starts_with(&a_prefix) || a.starts_with(&b_prefix)
+    path_keys_overlap(a, b)
 }
 
 /// Returns `true` iff `target` equals `protected_root` or resides strictly inside `protected_root`.
 /// Returns `false` when `target` is an ancestor/parent directory above `protected_root`, allowing
-/// the drive scanner to traverse parent directories (such as `Users`, `<user>`, `AppData`, and
-/// `AppData\Local`) while excluding GRAVITY's own data directory and Quarantine Vault themselves.
+/// the drive scanner to traverse parent directories while excluding GRAVITY's own data directory
+/// and Quarantine Vault themselves.
 pub fn is_same_or_descendant_path_key(target: &str, protected_root: &str) -> bool {
-    if target.is_empty() || protected_root.is_empty() {
-        return false;
-    }
-    if target == protected_root {
-        return true;
-    }
-    let root_prefix = format!("{protected_root}\\");
-    target.starts_with(&root_prefix)
+    is_same_or_descendant_key(target, protected_root)
 }
 
 pub fn compute_signed_free_delta(before: Option<u64>, after: Option<u64>) -> Option<i64> {

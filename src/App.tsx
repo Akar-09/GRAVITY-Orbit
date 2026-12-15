@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { Power, TriangleAlert } from "lucide-react";
 import { AppShell } from "./components/layout/AppShell";
 import { Button } from "./components/ui/Button";
@@ -22,6 +22,7 @@ import {
 import { useScanStore } from "./features/scanner/scanStore";
 import { useSettingsStore } from "./features/settings/settingsStore";
 import { useSummaryStore } from "./features/summary/summaryStore";
+import { resolvePlatformProfile } from "./services/platform/platform";
 import { ChangesPage } from "./pages/ChangesPage";
 import { CleanupPage } from "./pages/CleanupPage";
 import { OverviewPage } from "./pages/OverviewPage";
@@ -37,6 +38,7 @@ export function App() {
 
   const settings = useSettingsStore((s) => s.settings);
   const appInfo = useSettingsStore((s) => s.appInfo);
+  const platformProfile = resolvePlatformProfile(appInfo);
   const isSavingSettings = useSettingsStore((s) => s.isSaving);
   const settingsError = useSettingsStore((s) => s.error);
   const statusBanner = useSettingsStore((s) => s.statusBanner);
@@ -175,16 +177,34 @@ export function App() {
   );
   const restoreQuarantineItem = useCleanupStore((s) => s.restoreItem);
   const clearRestoreConflict = useCleanupStore((s) => s.clearRestoreConflict);
+  const cancelCleanupConfirmation = useCleanupStore(
+    (s) => s.cancelCleanupConfirmation,
+  );
+  const invalidateCleanupPreviewForScan = useCleanupStore(
+    (s) => s.invalidateCleanupPreviewForScan,
+  );
 
   const manualContextMenu = useManualDeleteStore((s) => s.contextMenu);
   const manualConfirmOpen = useManualDeleteStore((s) => s.confirmModalOpen);
   const manualActiveInspection = useManualDeleteStore(
     (s) => s.activeInspection,
   );
+  const manualMixedNotice = useManualDeleteStore((s) => s.mixedSelectionNotice);
   const isManualDeleting = useManualDeleteStore((s) => s.isDeleting);
   const manualDeleteReport = useManualDeleteStore((s) => s.lastReport);
   const manualDeleteError = useManualDeleteStore((s) => s.error);
-  const selectSingleFile = useManualDeleteStore((s) => s.selectSingleFile);
+  const focusFileForInspection = useManualDeleteStore(
+    (s) => s.focusFileForInspection,
+  );
+  const clearManualVolumeSelection = useManualDeleteStore(
+    (s) => s.clearVolumeSelection,
+  );
+  const setReadOnlyProtectedView = useManualDeleteStore(
+    (s) => s.setReadOnlyProtectedView,
+  );
+  const invalidateManualSafetyState = useManualDeleteStore(
+    (s) => s.invalidateSafetyState,
+  );
   const closeManualContextMenu = useManualDeleteStore(
     (s) => s.closeContextMenu,
   );
@@ -274,9 +294,18 @@ export function App() {
     setActivePage,
   ]);
 
+  const prevSelectedVolumeIdRef = useRef<string | null>(selectedVolumeId);
+
   // Load persisted SQLite scan summary, snapshots, and runway state whenever the selected volume changes,
-  // and synchronize the temporary-file preview to the newly selected volume so stale previews never bleed across drives.
+  // synchronize the temporary-file preview to the newly selected volume, and invalidate manual safety/selection state on drive switch.
   useEffect(() => {
+    const prevVolumeId = prevSelectedVolumeIdRef.current;
+    prevSelectedVolumeIdRef.current = selectedVolumeId;
+    if (prevVolumeId !== null && prevVolumeId !== selectedVolumeId) {
+      invalidateManualSafetyState();
+    } else {
+      closeManualContextMenu();
+    }
     syncActiveVolumePreview(selectedVolumeId);
     if (selectedVolumeId !== null) {
       void loadLatestSummaryForVolume(selectedVolumeId);
@@ -286,17 +315,29 @@ export function App() {
   }, [
     selectedVolumeId,
     syncActiveVolumePreview,
+    invalidateManualSafetyState,
+    closeManualContextMenu,
     loadLatestSummaryForVolume,
     loadSnapshotsForVolume,
     loadRunwayForVolume,
   ]);
 
-  // Defer Quarantine slot disk enumeration until the Cleanup page is opened
+  // Defer Quarantine slot disk enumeration until the Cleanup page is opened,
+  // and revoke any pending Cleanup confirmation authorization when navigating away.
   useEffect(() => {
-    if (resolvedPage === "cleanup" && selectedVolumeId !== null) {
-      void loadCleanupOverview(selectedVolumeId);
+    if (resolvedPage === "cleanup") {
+      if (selectedVolumeId !== null) {
+        void loadCleanupOverview(selectedVolumeId);
+      }
+    } else {
+      cancelCleanupConfirmation(selectedVolumeId);
     }
-  }, [resolvedPage, selectedVolumeId, loadCleanupOverview]);
+  }, [
+    resolvedPage,
+    selectedVolumeId,
+    loadCleanupOverview,
+    cancelCleanupConfirmation,
+  ]);
 
   const usableScanSummary =
     selectedVolumeId !== null
@@ -393,6 +434,8 @@ export function App() {
   const handleAnalyzeAlertVolume = (volumeId: string, alertId: string) => {
     void selectVolume(volumeId);
     setActivePage("overview");
+    invalidateManualSafetyState(volumeId);
+    invalidateCleanupPreviewForScan(volumeId);
     void startScan(volumeId);
     void acknowledgeAlert({ alertId });
   };
@@ -558,7 +601,12 @@ export function App() {
                     <strong className="text-[var(--color-text-primary)]">
                       System tray icon unavailable:
                     </strong>{" "}
-                    GRAVITY keeps this window accessible on the Windows taskbar
+                    GRAVITY keeps this window accessible on the{" "}
+                    {platformProfile.osFamily === "macos"
+                      ? "Dock"
+                      : platformProfile.osFamily === "linux"
+                        ? "desktop taskbar"
+                        : "Windows taskbar"}{" "}
                     instead of hiding when closed.
                   </span>
                 </div>
@@ -641,6 +689,8 @@ export function App() {
             void setHistoryRange(range);
           }}
           onStartScan={(id) => {
+            invalidateManualSafetyState(id);
+            invalidateCleanupPreviewForScan(id);
             void startScan(id);
           }}
           onCancelScan={() => {
@@ -660,6 +710,9 @@ export function App() {
           }}
           onOpenLargestFileItem={(item) => {
             if (selectedVolumeId !== null && usableScanSummary !== null) {
+              // Opening a large file never selects it automatically; clear any prior selection first.
+              clearManualVolumeSelection(selectedVolumeId);
+              setReadOnlyProtectedView(selectedVolumeId, false);
               setBrowseMode(selectedVolumeId, "folders");
               void openDirectoryAndReveal(
                 selectedVolumeId,
@@ -667,10 +720,13 @@ export function App() {
                 item.parentDirId,
                 item.key,
               );
-              selectSingleFile(selectedVolumeId, {
+              focusFileForInspection(selectedVolumeId, {
                 path: item.path,
                 name: item.name,
-                estimatedBytes: item.allocatedBytes,
+                allocatedBytes: item.allocatedBytes,
+                logicalBytes: item.logicalBytes,
+                category: item.category,
+                safetyHint: item.safetyHint ?? null,
               });
             }
             setActivePage("explorer");
@@ -727,6 +783,8 @@ export function App() {
             void selectVolume(id);
           }}
           onStartScan={(id) => {
+            invalidateManualSafetyState(id);
+            invalidateCleanupPreviewForScan(id);
             void startScan(id);
           }}
           onCancelScan={() => {
@@ -771,6 +829,8 @@ export function App() {
             void setHistoryRange(range);
           }}
           onStartScan={(id) => {
+            invalidateManualSafetyState(id);
+            invalidateCleanupPreviewForScan(id);
             void startScan(id);
           }}
           onCancelScan={() => {
@@ -968,6 +1028,7 @@ export function App() {
       <ManualDeleteModal
         open={manualConfirmOpen}
         inspection={manualActiveInspection}
+        mixedSelectionNotice={manualMixedNotice}
         unitSystem={settings.unitSystem}
         isDeleting={isManualDeleting}
         onCancel={cancelManualConfirmation}

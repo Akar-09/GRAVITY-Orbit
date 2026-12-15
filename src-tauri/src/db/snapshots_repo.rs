@@ -857,6 +857,9 @@ mod tests {
             unavailable_reason: None,
             status_message: None,
             observed_at: "2026-12-05T08:00:00.000Z".to_string(),
+            container_id: None,
+            capacity_note: None,
+            is_case_sensitive: None,
         }
     }
 

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "GRAVITY",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "identifier": "com.gravity.storagedetective",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -30,16 +30,18 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": ["nsis", "deb", "rpm", "app", "dmg"],
     "publisher": "GRAVITY Storage Detective",
     "copyright": "Copyright (c) 2026 GRAVITY",
     "category": "Utility",
-    "shortDescription": "Local-first Windows storage analyzer and detective",
-    "longDescription": "GRAVITY — Intelligent Storage Detective. Local-first Windows 10/11 volume inspection, interactive storage explorer, dated snapshot comparisons, background drop alerts, reversible quarantine cleanup, and offline summaries.",
+    "shortDescription": "Local-first storage analyzer for Windows, Linux, and macOS",
+    "longDescription": "GRAVITY — Intelligent Storage Detective. Local-first desktop volume inspection, interactive Orbit storage explorer, dated snapshot comparisons, background drop alerts, read-only temporary-file inspection, and verified Windows cleanup.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.icns",
       "icons/icon.ico"
     ],
     "windows": {
@@ -55,6 +57,29 @@
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico",
         "installerHooks": "windows/hooks.nsh"
+      }
+    },
+    "linux": {
+      "deb": {
+        "section": "utils",
+        "priority": "optional",
+        "recommends": [
+          "libayatana-appindicator3-1",
+          "libsecret-1-0",
+          "xdg-utils"
+        ]
+      },
+      "rpm": {
+        "release": "1",
+        "recommends": ["xdg-utils", "libsecret"]
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "dmg": {
+        "appPosition": { "x": 180, "y": 170 },
+        "applicationFolderPosition": { "x": 480, "y": 170 },
+        "windowSize": { "width": 660, "height": 400 }
       }
     }
   }

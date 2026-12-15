@@ -239,6 +239,9 @@ fn build_volume_info_from_space(
                     unavailable_reason: None,
                     status_message: None,
                     observed_at: id.observed_at,
+                    container_id: None,
+                    capacity_note: None,
+                    is_case_sensitive: Some(false),
                 }
             }
             Err(unreliable) => {
@@ -260,6 +263,9 @@ fn build_volume_info_from_space(
                     unavailable_reason: Some(reason),
                     status_message: Some(reason.user_message().to_string()),
                     observed_at: id.observed_at,
+                    container_id: None,
+                    capacity_note: None,
+                    is_case_sensitive: Some(false),
                 }
             }
         },
@@ -282,6 +288,9 @@ fn build_volume_info_from_space(
                 unavailable_reason: Some(reason),
                 status_message: Some(reason.user_message().to_string()),
                 observed_at: id.observed_at,
+                container_id: None,
+                capacity_note: None,
+                is_case_sensitive: Some(false),
             }
         }
     }

@@ -223,18 +223,20 @@ fn build_status_from_conn(
         });
     }
 
-    // Sort with C: first, then alphabetical by drive letter / mount point.
+    // Sort with primary system root (`C:` on Windows or `/` on Linux/macOS) first, then alphabetical.
     states.sort_by(|a, b| {
-        let a_is_c = a
+        let a_is_primary = a
             .drive_letter
             .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case("C"));
-        let b_is_c = b
+            .is_some_and(|l| l.eq_ignore_ascii_case("C"))
+            || a.mount_point == "/";
+        let b_is_primary = b
             .drive_letter
             .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case("C"));
-        b_is_c
-            .cmp(&a_is_c)
+            .is_some_and(|l| l.eq_ignore_ascii_case("C"))
+            || b.mount_point == "/";
+        b_is_primary
+            .cmp(&a_is_primary)
             .then_with(|| a.mount_point.cmp(&b.mount_point))
             .then_with(|| a.volume_id.cmp(&b.volume_id))
     });
@@ -673,7 +675,11 @@ pub fn run_sampling_pass(ctx: &SamplingPassContext<'_>) -> AppResult<SamplingPas
                             next_cooldown_until = Some(cooldown_iso);
 
                             if settings.desktop_notifications_enabled {
-                                let short_mount = live_vol.mount_point.trim_end_matches('\\');
+                                let short_mount = if live_vol.mount_point == "/" {
+                                    "/"
+                                } else {
+                                    live_vol.mount_point.trim_end_matches(['\\', '/'])
+                                };
                                 let title = format!("GRAVITY — Free Space Drop on {short_mount}");
                                 let body = format!(
                                     "{} lost {} over {} ({} → {} free). Click to open GRAVITY for a manual scan.",
@@ -796,6 +802,9 @@ mod tests {
             unavailable_reason: None,
             status_message: None,
             observed_at: observed_at.to_string(),
+            container_id: None,
+            capacity_note: None,
+            is_case_sensitive: None,
         }
     }
 
@@ -1126,6 +1135,9 @@ mod tests {
             unavailable_reason: Some(UnavailableReason::MediaNotPresent),
             status_message: Some("Media not present".into()),
             observed_at: t2.to_rfc3339_opts(SecondsFormat::Millis, true),
+            container_id: None,
+            capacity_note: None,
+            is_case_sensitive: None,
         };
         provider.set_volumes(vec![
             make_ready_volume(

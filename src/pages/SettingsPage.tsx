@@ -6,6 +6,7 @@ import { Card } from "../components/ui/Card";
 import { ErrorBanner } from "../components/ui/ErrorBanner";
 import { formatBytes, unitSystemDescription } from "../services/format/bytes";
 import { formatObservedDateTime } from "../services/format/time";
+import { resolvePlatformProfile } from "../services/platform/platform";
 import type { GravityIpcError } from "../types/ipc";
 import type {
   AiProviderFormat,
@@ -211,6 +212,7 @@ export function SettingsPage({
   const [endpointDraft, setEndpointDraft] = useState(settings.aiEndpointUrl);
   const [modelDraft, setModelDraft] = useState(settings.aiModelName);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const platformProfile = resolvePlatformProfile(appInfo);
 
   useEffect(() => {
     setEndpointDraft(settings.aiEndpointUrl);
@@ -919,9 +921,11 @@ export function SettingsPage({
                       className="h-3.5 w-3.5 text-[var(--color-accent)]"
                       aria-hidden="true"
                     />
-                    Windows DPAPI API Key
+                    {platformProfile.secretStoreTitle}
                   </span>
-                  {aiProviderStatus?.hasSavedApiKey ? (
+                  {!platformProfile.supportsSecureAiKeyStore ? (
+                    <Badge variant="warning">Keyring Unavailable</Badge>
+                  ) : aiProviderStatus?.hasSavedApiKey ? (
                     <Badge variant="positive">
                       Saved ({aiProviderStatus.maskedKeyHint ?? "Encrypted"})
                     </Badge>
@@ -930,7 +934,7 @@ export function SettingsPage({
                   )}
                 </div>
                 <p className="text-[11px] text-[var(--color-text-secondary)]">
-                  Encrypted locally with your Windows user account (`CryptProtectData`). Never stored in SQLite or logs.
+                  {platformProfile.secretStoreSubtitle}
                 </p>
 
                 {aiKeyError ? (
@@ -953,20 +957,29 @@ export function SettingsPage({
                     type="password"
                     autoComplete="off"
                     value={apiKeyDraft}
-                    disabled={isUpdatingAiKey}
+                    disabled={
+                      isUpdatingAiKey ||
+                      !platformProfile.supportsSecureAiKeyStore
+                    }
                     onChange={(e) => setApiKeyDraft(e.target.value)}
                     placeholder={
-                      settings.aiSummaryMode === "local_loopback"
-                        ? "Optional for local loopback"
-                        : "Enter API key…"
+                      !platformProfile.supportsSecureAiKeyStore
+                        ? "Unavailable without OS keyring"
+                        : settings.aiSummaryMode === "local_loopback"
+                          ? "Optional for local loopback"
+                          : "Enter API key…"
                     }
-                    className="h-8 min-w-[160px] flex-1 rounded-[var(--radius-sm)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2.5 font-mono text-xs text-[var(--color-text-primary)]"
+                    className="h-8 min-w-[160px] flex-1 rounded-[var(--radius-sm)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2.5 font-mono text-xs text-[var(--color-text-primary)] disabled:opacity-60"
                   />
                   {onSaveAiApiKey ? (
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={isUpdatingAiKey || apiKeyDraft.trim().length === 0}
+                      disabled={
+                        isUpdatingAiKey ||
+                        !platformProfile.supportsSecureAiKeyStore ||
+                        apiKeyDraft.trim().length === 0
+                      }
                       onClick={() => {
                         void onSaveAiApiKey(apiKeyDraft).then((ok) => {
                           if (ok) {
@@ -1053,13 +1066,13 @@ export function SettingsPage({
             <div className="flex flex-col gap-0.5 px-3 py-2">
               <dt className="text-[var(--color-text-secondary)]">SQLite Database Path</dt>
               <dd className="break-all font-mono text-[11px] text-[var(--color-text-primary)]">
-                {appInfo?.databasePath ?? "%LOCALAPPDATA%\\com.gravity.storagedetective\\gravity.db"}
+                {appInfo?.databasePath ?? platformProfile.defaultDbPathExample}
               </dd>
             </div>
             <div className="flex flex-col gap-0.5 px-3 py-2">
               <dt className="text-[var(--color-text-secondary)]">Bounded Log Directory</dt>
               <dd className="break-all font-mono text-[11px] text-[var(--color-text-primary)]">
-                {appInfo?.logDirectory ?? "%LOCALAPPDATA%\\com.gravity.storagedetective\\logs"}
+                {appInfo?.logDirectory ?? platformProfile.defaultLogDirExample}
               </dd>
             </div>
             <div className="flex items-center justify-between gap-4 px-3 py-2">

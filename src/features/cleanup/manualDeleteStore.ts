@@ -4,17 +4,40 @@ import {
   tauriCleanupApi,
 } from "../../services/ipc/cleanupApi";
 import { normalizeIpcError } from "../../services/ipc/client";
+import {
+  joinPlatformPath,
+  normalizePlatformPathKey,
+  resolvePlatformProfile,
+} from "../../services/platform/platform";
+import { useDriveStore } from "../drives/driveStore";
+import { useSettingsStore } from "../settings/settingsStore";
 import type {
   DeleteItemSkipReason,
+  FileSafetyInspectionItem,
   ManualDeleteInspectionSummary,
+  ManualDeleteTargetInspection,
   PermanentDeleteReport,
 } from "../../types/cleanup";
+import type { FileCategory, ScannedSafetyHint } from "../../types/explorer";
 import type { GravityIpcError } from "../../types/ipc";
+
+export const MAX_VISIBLE_SAFETY_BATCH = 200;
 
 export interface ManualFileSelectionItem {
   readonly path: string;
   readonly name: string;
   readonly estimatedBytes: number;
+  readonly category?: FileCategory | null | undefined;
+  readonly safetyHint?: ScannedSafetyHint | null | undefined;
+}
+
+export interface FocusedFileInspectionTarget {
+  readonly path: string;
+  readonly name: string;
+  readonly allocatedBytes: number;
+  readonly logicalBytes: number;
+  readonly category: FileCategory | null;
+  readonly safetyHint: ScannedSafetyHint | null;
 }
 
 export interface FileContextMenuState {
@@ -28,21 +51,16 @@ export interface FileContextMenuState {
 }
 
 export function normalizeWinPathKey(rawPath: string): string {
-  const withoutExt = rawPath.startsWith("\\\\?\\UNC\\")
-    ? `\\\\${rawPath.slice(8)}`
-    : rawPath.startsWith("\\\\?\\")
-      ? rawPath.slice(4)
-      : rawPath;
-  return withoutExt.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+  const activeVolume = useDriveStore.getState().selectedVolume;
+  const caseSensitive =
+    activeVolume?.isCaseSensitive ??
+    resolvePlatformProfile(useSettingsStore.getState().appInfo)
+      .defaultCaseSensitivePaths;
+  return normalizePlatformPathKey(rawPath, caseSensitive);
 }
 
 export function joinWinPath(parentDir: string, childRelative: string): string {
-  const cleanChild = childRelative.replace(/\//g, "\\").replace(/^\\+/, "");
-  if (!parentDir) {
-    return cleanChild;
-  }
-  const cleanParent = parentDir.replace(/\//g, "\\").replace(/\\+$/, "");
-  return `${cleanParent}\\${cleanChild}`;
+  return joinPlatformPath(parentDir, childRelative);
 }
 
 export function formatDeleteSkipReasonBadge(
@@ -79,6 +97,67 @@ export function formatDeleteSkipReasonBadge(
   }
 }
 
+function buildExcludedItemsNotice(
+  excluded: readonly ManualDeleteTargetInspection[],
+): string | null {
+  if (excluded.length === 0) {
+    return null;
+  }
+  const preview = excluded
+    .slice(0, 3)
+    .map(
+      (item) =>
+        `${item.name} (${item.badgeLabel ?? item.blockMessage ?? "Protected"})`,
+    )
+    .join("; ");
+  const extra =
+    excluded.length > 3 ? ` (+${excluded.length - 3} more)` : "";
+  return excluded.length === 1
+    ? `Removed 1 non-eligible item from selection: ${preview}. Confirm the remaining eligible file(s) below.`
+    : `Removed ${excluded.length} non-eligible items from selection: ${preview}${extra}. Confirm the remaining eligible file(s) below.`;
+}
+
+/**
+ * Formats the non-protected status badge for a scanned file row, guaranteeing that a positive
+ * `"User file"` label is shown ONLY after live backend approval (`ordinary_eligible_user_file`
+ * with `canManualDelete === true`), while unverified items display `"Checking…"` or `"Check required"`.
+ */
+export function formatNonProtectedFileBadge(
+  hint: ScannedSafetyHint | null | undefined,
+  liveItem: FileSafetyInspectionItem | undefined,
+  isChecking: boolean,
+): string {
+  if (isChecking) {
+    return "Checking…";
+  }
+  if (liveItem) {
+    if (
+      liveItem.safetyClass === "ordinary_eligible_user_file" &&
+      liveItem.canManualDelete
+    ) {
+      return liveItem.badgeLabel || "User file";
+    }
+    if (liveItem.safetyClass === "ordinary_eligible_user_file") {
+      return liveItem.badgeLabel || "User file • Read-only";
+    }
+    if (liveItem.safetyClass === "recognized_temporary_file") {
+      return "Temporary file • Review in Cleanup";
+    }
+    return liveItem.badgeLabel || "Check required";
+  }
+  const rawHintBadge = hint?.badgeLabel?.trim() ?? "";
+  if (rawHintBadge === "User file • Read-only") {
+    return rawHintBadge;
+  }
+  if (
+    rawHintBadge &&
+    !rawHintBadge.toLowerCase().startsWith("user file")
+  ) {
+    return rawHintBadge;
+  }
+  return "Check required";
+}
+
 export interface ManualDeleteStoreState {
   selectedByVolume: Record<
     string,
@@ -86,6 +165,21 @@ export interface ManualDeleteStoreState {
   >;
   anchorPathKeyByVolume: Record<string, string | null | undefined>;
   deletedByVolumeScan: Record<string, Record<string, boolean> | undefined>;
+  safetyByVolume: Record<
+    string,
+    Record<string, FileSafetyInspectionItem> | undefined
+  >;
+  safetyScanIdByVolume: Record<string, string | null | undefined>;
+  checkingPathsByVolume: Record<
+    string,
+    Record<string, boolean> | undefined
+  >;
+  focusedFileByVolume: Record<
+    string,
+    FocusedFileInspectionTarget | null | undefined
+  >;
+  readOnlyProtectedByVolume: Record<string, boolean | undefined>;
+  mixedSelectionNotice: string | null;
   contextMenu: FileContextMenuState | null;
   confirmModalOpen: boolean;
   isOpeningConfirm: boolean;
@@ -94,7 +188,25 @@ export interface ManualDeleteStoreState {
   lastReport: PermanentDeleteReport | null;
   error: GravityIpcError | null;
   inspectSeq: number;
+  safetySeq: number;
 
+  inspectVisibleFilesSafety: (
+    volumeId: string,
+    scanId: string,
+    rawPaths: readonly string[],
+    options?: { forceRevalidate?: boolean },
+  ) => Promise<void>;
+  invalidateSafetyState: (volumeId?: string | null) => void;
+  setReadOnlyProtectedView: (volumeId: string, active: boolean) => void;
+  revokeBackendAuthorizations: (params?: {
+    sessionId?: string | null;
+    volumeId?: string | null;
+  }) => void;
+  focusFileForInspection: (
+    volumeId: string,
+    target: FocusedFileInspectionTarget | null,
+  ) => void;
+  isFileLiveEligible: (volumeId: string, rawPath: string) => boolean;
   toggleFileSelection: (
     volumeId: string,
     file: ManualFileSelectionItem,
@@ -104,6 +216,10 @@ export interface ManualDeleteStoreState {
     volumeId: string,
     visibleFiles: readonly ManualFileSelectionItem[],
     targetFile: ManualFileSelectionItem,
+  ) => void;
+  selectAllEligibleFiles: (
+    volumeId: string,
+    visibleFiles: readonly ManualFileSelectionItem[],
   ) => void;
   clearVolumeSelection: (volumeId: string) => void;
   openContextMenuForFile: (params: {
@@ -126,6 +242,7 @@ export interface ManualDeleteStoreState {
         ) => Promise<void>)
       | undefined;
   }) => Promise<PermanentDeleteReport | null>;
+  dismissMixedSelectionNotice: () => void;
   dismissReport: () => void;
   dismissError: () => void;
 }
@@ -141,6 +258,12 @@ export function createManualDeleteStore(
     selectedByVolume: {},
     anchorPathKeyByVolume: {},
     deletedByVolumeScan: {},
+    safetyByVolume: {},
+    safetyScanIdByVolume: {},
+    checkingPathsByVolume: {},
+    focusedFileByVolume: {},
+    readOnlyProtectedByVolume: {},
+    mixedSelectionNotice: null,
     contextMenu: null,
     confirmModalOpen: false,
     isOpeningConfirm: false,
@@ -149,12 +272,480 @@ export function createManualDeleteStore(
     lastReport: null,
     error: null,
     inspectSeq: 0,
+    safetySeq: 0,
+
+    isFileLiveEligible: (volumeId, rawPath) => {
+      if (get().readOnlyProtectedByVolume[volumeId]) {
+        return false;
+      }
+      const key = normalizeWinPathKey(rawPath);
+      if (!key) {
+        return false;
+      }
+      return Boolean(get().safetyByVolume[volumeId]?.[key]?.canManualDelete);
+    },
+
+    revokeBackendAuthorizations: (params) => {
+      if (api.revokeManualDeleteSessions) {
+        void api
+          .revokeManualDeleteSessions({
+            sessionId: params?.sessionId ?? null,
+            volumeId: params?.volumeId ?? null,
+          })
+          .catch(() => undefined);
+      }
+    },
+
+    setReadOnlyProtectedView: (volumeId, active) => {
+      if (!volumeId) {
+        return;
+      }
+      const wasActive = Boolean(get().readOnlyProtectedByVolume[volumeId]);
+      if (active) {
+        const hadPendingOrSelection =
+          Object.keys(get().selectedByVolume[volumeId] ?? {}).length > 0 ||
+          get().activeInspection?.volumeId === volumeId ||
+          get().isOpeningConfirm ||
+          get().contextMenu?.volumeId === volumeId;
+        set((state) => {
+          const closeModal =
+            state.activeInspection?.volumeId === volumeId ||
+            state.confirmModalOpen ||
+            state.isOpeningConfirm;
+          const closeMenu = state.contextMenu?.volumeId === volumeId;
+          return {
+            safetySeq: state.safetySeq + 1,
+            inspectSeq: state.inspectSeq + 1,
+            readOnlyProtectedByVolume: {
+              ...state.readOnlyProtectedByVolume,
+              [volumeId]: true,
+            },
+            checkingPathsByVolume: {
+              ...state.checkingPathsByVolume,
+              [volumeId]: {},
+            },
+            selectedByVolume: {
+              ...state.selectedByVolume,
+              [volumeId]: {},
+            },
+            anchorPathKeyByVolume: {
+              ...state.anchorPathKeyByVolume,
+              [volumeId]: null,
+            },
+            contextMenu: closeMenu ? null : state.contextMenu,
+            confirmModalOpen: closeModal ? false : state.confirmModalOpen,
+            isOpeningConfirm: closeModal ? false : state.isOpeningConfirm,
+            activeInspection: closeModal ? null : state.activeInspection,
+            mixedSelectionNotice: null,
+          };
+        });
+        if (!wasActive || hadPendingOrSelection) {
+          get().revokeBackendAuthorizations({ volumeId });
+        }
+      } else if (wasActive) {
+        set((state) => ({
+          readOnlyProtectedByVolume: {
+            ...state.readOnlyProtectedByVolume,
+            [volumeId]: false,
+          },
+        }));
+      }
+    },
+
+    focusFileForInspection: (volumeId, target) => {
+      set((state) => ({
+        focusedFileByVolume: {
+          ...state.focusedFileByVolume,
+          [volumeId]: target,
+        },
+      }));
+    },
+
+    invalidateSafetyState: (volumeId) => {
+      get().revokeBackendAuthorizations({ volumeId: volumeId ?? null });
+      set((state) => {
+        const nextSafetySeq = state.safetySeq + 1;
+        const nextInspectSeq = state.inspectSeq + 1;
+
+        if (!volumeId) {
+          return {
+            safetySeq: nextSafetySeq,
+            inspectSeq: nextInspectSeq,
+            safetyByVolume: {},
+            safetyScanIdByVolume: {},
+            checkingPathsByVolume: {},
+            selectedByVolume: {},
+            anchorPathKeyByVolume: {},
+            contextMenu: null,
+            confirmModalOpen: false,
+            isOpeningConfirm: false,
+            activeInspection: null,
+            mixedSelectionNotice: null,
+          };
+        }
+
+        const nextSafety = { ...state.safetyByVolume };
+        delete nextSafety[volumeId];
+        const nextScanIds = { ...state.safetyScanIdByVolume };
+        delete nextScanIds[volumeId];
+        const nextChecking = { ...state.checkingPathsByVolume };
+        delete nextChecking[volumeId];
+        const nextSelected = { ...state.selectedByVolume, [volumeId]: {} };
+        const nextAnchors = {
+          ...state.anchorPathKeyByVolume,
+          [volumeId]: null,
+        };
+
+        const closeModal =
+          state.activeInspection?.volumeId === volumeId ||
+          state.confirmModalOpen;
+        const closeMenu = state.contextMenu?.volumeId === volumeId;
+
+        return {
+          safetySeq: nextSafetySeq,
+          inspectSeq: nextInspectSeq,
+          safetyByVolume: nextSafety,
+          safetyScanIdByVolume: nextScanIds,
+          checkingPathsByVolume: nextChecking,
+          selectedByVolume: nextSelected,
+          anchorPathKeyByVolume: nextAnchors,
+          contextMenu: closeMenu ? null : state.contextMenu,
+          confirmModalOpen: closeModal ? false : state.confirmModalOpen,
+          isOpeningConfirm: closeModal ? false : state.isOpeningConfirm,
+          activeInspection: closeModal ? null : state.activeInspection,
+          mixedSelectionNotice: null,
+        };
+      });
+    },
+
+    inspectVisibleFilesSafety: async (
+      volumeId,
+      scanId,
+      rawPaths,
+      options,
+    ) => {
+      if (
+        !volumeId ||
+        !scanId ||
+        rawPaths.length === 0 ||
+        get().readOnlyProtectedByVolume[volumeId]
+      ) {
+        return;
+      }
+
+      const force = Boolean(options?.forceRevalidate);
+      const prevScanId = get().safetyScanIdByVolume[volumeId] ?? null;
+      const scanChanged = prevScanId !== null && prevScanId !== scanId;
+
+      if (scanChanged) {
+        get().revokeBackendAuthorizations({ volumeId });
+        set((state) => ({
+          safetySeq: state.safetySeq + 1,
+          inspectSeq: state.inspectSeq + 1,
+          safetyByVolume: {
+            ...state.safetyByVolume,
+            [volumeId]: {},
+          },
+          safetyScanIdByVolume: {
+            ...state.safetyScanIdByVolume,
+            [volumeId]: scanId,
+          },
+          checkingPathsByVolume: {
+            ...state.checkingPathsByVolume,
+            [volumeId]: {},
+          },
+          selectedByVolume: {
+            ...state.selectedByVolume,
+            [volumeId]: {},
+          },
+          anchorPathKeyByVolume: {
+            ...state.anchorPathKeyByVolume,
+            [volumeId]: null,
+          },
+          contextMenu:
+            state.contextMenu?.volumeId === volumeId ? null : state.contextMenu,
+          confirmModalOpen:
+            state.activeInspection?.volumeId === volumeId
+              ? false
+              : state.confirmModalOpen,
+          activeInspection:
+            state.activeInspection?.volumeId === volumeId
+              ? null
+              : state.activeInspection,
+        }));
+      } else if (prevScanId === null) {
+        set((state) => ({
+          safetyScanIdByVolume: {
+            ...state.safetyScanIdByVolume,
+            [volumeId]: scanId,
+          },
+        }));
+      }
+
+      const curSafety = get().safetyByVolume[volumeId] ?? {};
+      const curChecking = get().checkingPathsByVolume[volumeId] ?? {};
+      const toCheckPaths: string[] = [];
+      const toCheckKeys: string[] = [];
+      const seenBatch = new Set<string>();
+
+      for (const raw of rawPaths) {
+        if (toCheckPaths.length >= MAX_VISIBLE_SAFETY_BATCH) {
+          break;
+        }
+        const trimmed = raw.trim();
+        if (!trimmed) {
+          continue;
+        }
+        const key = normalizeWinPathKey(trimmed);
+        if (!key || seenBatch.has(key)) {
+          continue;
+        }
+        if (!force && (curSafety[key] || curChecking[key])) {
+          continue;
+        }
+        seenBatch.add(key);
+        toCheckPaths.push(trimmed);
+        toCheckKeys.push(key);
+      }
+
+      if (toCheckPaths.length === 0) {
+        return;
+      }
+
+      // Fail closed if the backend inspection service is unavailable
+      if (!api.inspectFilesSafety) {
+        set((state) => {
+          const nextMap = { ...(state.safetyByVolume[volumeId] ?? {}) };
+          for (let i = 0; i < toCheckPaths.length; i += 1) {
+            const p = toCheckPaths[i]!;
+            const k = toCheckKeys[i]!;
+            nextMap[k] = {
+              requestedPath: p,
+              normalizedPathKey: k,
+              canonicalPath: null,
+              safetyClass: "unknown_or_unverified",
+              reasonCode: "unverified_identity_or_role",
+              canManualDelete: false,
+              canAutoCleanup: false,
+              canQuarantine: false,
+              badgeLabel: "Check required",
+              detailHeadline: "This file can't be deleted in GRAVITY.",
+              detailReason:
+                "Live safety verification is unavailable for this item.",
+              uninstallGuidance: null,
+              installedGame: null,
+              launcherLabel: null,
+              allocatedBytes: 0,
+              logicalBytes: 0,
+              hardlinkCount: 1,
+              isInUse: false,
+              isReadonly: false,
+            };
+          }
+          return {
+            safetyByVolume: {
+              ...state.safetyByVolume,
+              [volumeId]: nextMap,
+            },
+          };
+        });
+        return;
+      }
+
+      const expectedSafetySeq = get().safetySeq;
+      set((state) => {
+        const nextChecking = { ...(state.checkingPathsByVolume[volumeId] ?? {}) };
+        for (const k of toCheckKeys) {
+          nextChecking[k] = true;
+        }
+        return {
+          checkingPathsByVolume: {
+            ...state.checkingPathsByVolume,
+            [volumeId]: nextChecking,
+          },
+        };
+      });
+
+      try {
+        const response = await api.inspectFilesSafety(volumeId, toCheckPaths);
+        // Drop stale / late IPC responses if safety state was invalidated or scan changed
+        if (
+          get().safetySeq !== expectedSafetySeq ||
+          get().safetyScanIdByVolume[volumeId] !== scanId ||
+          get().readOnlyProtectedByVolume[volumeId] ||
+          response.volumeId !== volumeId
+        ) {
+          return;
+        }
+
+        set((state) => {
+          const nextChecking = {
+            ...(state.checkingPathsByVolume[volumeId] ?? {}),
+          };
+          for (const k of toCheckKeys) {
+            delete nextChecking[k];
+          }
+
+          const nextSafety = { ...(state.safetyByVolume[volumeId] ?? {}) };
+          for (const item of response.items) {
+            const reqKey = normalizeWinPathKey(item.requestedPath);
+            if (reqKey) {
+              nextSafety[reqKey] = item;
+            }
+            if (item.normalizedPathKey) {
+              nextSafety[item.normalizedPathKey] = item;
+            }
+            if (item.canonicalPath) {
+              const canonKey = normalizeWinPathKey(item.canonicalPath);
+              if (canonKey) {
+                nextSafety[canonKey] = item;
+              }
+            }
+          }
+          // Any requested path missing from response fails closed!
+          for (let i = 0; i < toCheckKeys.length; i += 1) {
+            const k = toCheckKeys[i]!;
+            const p = toCheckPaths[i]!;
+            if (!nextSafety[k]) {
+              nextSafety[k] = {
+                requestedPath: p,
+                normalizedPathKey: k,
+                canonicalPath: null,
+                safetyClass: "unknown_or_unverified",
+                reasonCode: "unverified_identity_or_role",
+                canManualDelete: false,
+                canAutoCleanup: false,
+                canQuarantine: false,
+                badgeLabel: "Check required",
+                detailHeadline: "This file can't be deleted in GRAVITY.",
+                detailReason:
+                  "Eligibility could not be confirmed by the backend.",
+                uninstallGuidance: null,
+                installedGame: null,
+                launcherLabel: null,
+                allocatedBytes: 0,
+                logicalBytes: 0,
+                hardlinkCount: 1,
+                isInUse: false,
+                isReadonly: false,
+              };
+            }
+          }
+
+          // Prune any selected file whose live revalidation is no longer eligible!
+          const curSelected = state.selectedByVolume[volumeId] ?? {};
+          const nextSelected: Record<string, ManualFileSelectionItem> = {};
+          for (const [selKey, selVal] of Object.entries(curSelected)) {
+            if (nextSafety[selKey]?.canManualDelete === true) {
+              nextSelected[selKey] = selVal;
+            }
+          }
+
+          return {
+            checkingPathsByVolume: {
+              ...state.checkingPathsByVolume,
+              [volumeId]: nextChecking,
+            },
+            safetyByVolume: {
+              ...state.safetyByVolume,
+              [volumeId]: nextSafety,
+            },
+            selectedByVolume: {
+              ...state.selectedByVolume,
+              [volumeId]: nextSelected,
+            },
+          };
+        });
+      } catch {
+        if (
+          get().safetySeq !== expectedSafetySeq ||
+          get().safetyScanIdByVolume[volumeId] !== scanId
+        ) {
+          return;
+        }
+        // Fail closed on IPC / volume query failure: mark checked keys unavailable and prune from selection
+        set((state) => {
+          const nextChecking = {
+            ...(state.checkingPathsByVolume[volumeId] ?? {}),
+          };
+          const nextSafety = { ...(state.safetyByVolume[volumeId] ?? {}) };
+          const nextSelected = { ...(state.selectedByVolume[volumeId] ?? {}) };
+
+          for (let i = 0; i < toCheckKeys.length; i += 1) {
+            const k = toCheckKeys[i]!;
+            const p = toCheckPaths[i]!;
+            delete nextChecking[k];
+            delete nextSelected[k];
+            nextSafety[k] = {
+              requestedPath: p,
+              normalizedPathKey: k,
+              canonicalPath: null,
+              safetyClass: "unknown_or_unverified",
+              reasonCode: "volume_unavailable_or_stale",
+              canManualDelete: false,
+              canAutoCleanup: false,
+              canQuarantine: false,
+              badgeLabel: "Check required • Unavailable",
+              detailHeadline: "This file can't be deleted in GRAVITY.",
+              detailReason:
+                "Drive or file metadata could not be verified. Rescan or check drive connection.",
+              uninstallGuidance: null,
+              installedGame: null,
+              launcherLabel: null,
+              allocatedBytes: 0,
+              logicalBytes: 0,
+              hardlinkCount: 1,
+              isInUse: false,
+              isReadonly: false,
+            };
+          }
+
+          return {
+            checkingPathsByVolume: {
+              ...state.checkingPathsByVolume,
+              [volumeId]: nextChecking,
+            },
+            safetyByVolume: {
+              ...state.safetyByVolume,
+              [volumeId]: nextSafety,
+            },
+            selectedByVolume: {
+              ...state.selectedByVolume,
+              [volumeId]: nextSelected,
+            },
+          };
+        });
+      }
+    },
 
     toggleFileSelection: (volumeId, file) => {
+      if (get().readOnlyProtectedByVolume[volumeId]) {
+        return;
+      }
       const key = normalizeWinPathKey(file.path);
       if (!key) {
         return;
       }
+      const liveItem = get().safetyByVolume[volumeId]?.[key];
+      // Strictly forbid selecting any file unless backend live inspection approved `canManualDelete`!
+      if (!liveItem || !liveItem.canManualDelete) {
+        set((state) => ({
+          focusedFileByVolume: {
+            ...state.focusedFileByVolume,
+            [volumeId]: {
+              path: file.path,
+              name: file.name,
+              allocatedBytes: file.estimatedBytes,
+              logicalBytes: liveItem?.logicalBytes ?? file.estimatedBytes,
+              category: file.category ?? null,
+              safetyHint: file.safetyHint ?? null,
+            },
+          },
+        }));
+        return;
+      }
+
+      get().revokeBackendAuthorizations({ volumeId });
       set((state) => {
         const curMap = { ...(state.selectedByVolume[volumeId] ?? {}) };
         if (curMap[key]) {
@@ -162,7 +753,9 @@ export function createManualDeleteStore(
         } else {
           curMap[key] = file;
         }
+        const closeModal = state.activeInspection?.volumeId === volumeId;
         return {
+          inspectSeq: state.inspectSeq + 1,
           selectedByVolume: {
             ...state.selectedByVolume,
             [volumeId]: curMap,
@@ -171,32 +764,79 @@ export function createManualDeleteStore(
             ...state.anchorPathKeyByVolume,
             [volumeId]: key,
           },
+          focusedFileByVolume: {
+            ...state.focusedFileByVolume,
+            [volumeId]: null,
+          },
+          confirmModalOpen: closeModal ? false : state.confirmModalOpen,
+          isOpeningConfirm: closeModal ? false : state.isOpeningConfirm,
+          activeInspection: closeModal ? null : state.activeInspection,
         };
       });
     },
 
     selectSingleFile: (volumeId, file) => {
+      if (get().readOnlyProtectedByVolume[volumeId]) {
+        return;
+      }
       const key = normalizeWinPathKey(file.path);
       if (!key) {
         return;
       }
-      set((state) => ({
-        selectedByVolume: {
-          ...state.selectedByVolume,
-          [volumeId]: { [key]: file },
-        },
-        anchorPathKeyByVolume: {
-          ...state.anchorPathKeyByVolume,
-          [volumeId]: key,
-        },
-      }));
+      const liveItem = get().safetyByVolume[volumeId]?.[key];
+      if (!liveItem || !liveItem.canManualDelete) {
+        set((state) => ({
+          focusedFileByVolume: {
+            ...state.focusedFileByVolume,
+            [volumeId]: {
+              path: file.path,
+              name: file.name,
+              allocatedBytes: file.estimatedBytes,
+              logicalBytes: liveItem?.logicalBytes ?? file.estimatedBytes,
+              category: file.category ?? null,
+              safetyHint: file.safetyHint ?? null,
+            },
+          },
+        }));
+        return;
+      }
+      get().revokeBackendAuthorizations({ volumeId });
+      set((state) => {
+        const closeModal = state.activeInspection?.volumeId === volumeId;
+        return {
+          inspectSeq: state.inspectSeq + 1,
+          selectedByVolume: {
+            ...state.selectedByVolume,
+            [volumeId]: { [key]: file },
+          },
+          anchorPathKeyByVolume: {
+            ...state.anchorPathKeyByVolume,
+            [volumeId]: key,
+          },
+          focusedFileByVolume: {
+            ...state.focusedFileByVolume,
+            [volumeId]: null,
+          },
+          confirmModalOpen: closeModal ? false : state.confirmModalOpen,
+          isOpeningConfirm: closeModal ? false : state.isOpeningConfirm,
+          activeInspection: closeModal ? null : state.activeInspection,
+        };
+      });
     },
 
     selectFileRange: (volumeId, visibleFiles, targetFile) => {
+      if (get().readOnlyProtectedByVolume[volumeId]) {
+        return;
+      }
       const targetKey = normalizeWinPathKey(targetFile.path);
       if (!targetKey) {
         return;
       }
+      const safetyMap = get().safetyByVolume[volumeId] ?? {};
+      if (!safetyMap[targetKey]?.canManualDelete) {
+        return;
+      }
+
       const anchorKey = get().anchorPathKeyByVolume[volumeId] ?? null;
       const anchorIdx =
         anchorKey !== null
@@ -213,39 +853,107 @@ export function createManualDeleteStore(
         return;
       }
 
+      get().revokeBackendAuthorizations({ volumeId });
       const start = Math.min(anchorIdx, targetIdx);
       const end = Math.max(anchorIdx, targetIdx);
       set((state) => {
+        const curSafetyMap = state.safetyByVolume[volumeId] ?? {};
         const nextMap = { ...(state.selectedByVolume[volumeId] ?? {}) };
         for (let i = start; i <= end; i += 1) {
           const item = visibleFiles[i];
           if (item) {
             const k = normalizeWinPathKey(item.path);
-            if (k) {
+            // Strictly skip protected / unknown / uninspected files during Shift+Click range selection!
+            if (k && curSafetyMap[k]?.canManualDelete === true) {
               nextMap[k] = item;
             }
           }
         }
+        const closeModal = state.activeInspection?.volumeId === volumeId;
         return {
+          inspectSeq: state.inspectSeq + 1,
           selectedByVolume: {
             ...state.selectedByVolume,
             [volumeId]: nextMap,
           },
+          focusedFileByVolume: {
+            ...state.focusedFileByVolume,
+            [volumeId]: null,
+          },
+          confirmModalOpen: closeModal ? false : state.confirmModalOpen,
+          isOpeningConfirm: closeModal ? false : state.isOpeningConfirm,
+          activeInspection: closeModal ? null : state.activeInspection,
+        };
+      });
+    },
+
+    selectAllEligibleFiles: (volumeId, visibleFiles) => {
+      if (get().readOnlyProtectedByVolume[volumeId]) {
+        return;
+      }
+      get().revokeBackendAuthorizations({ volumeId });
+      set((state) => {
+        const safetyMap = state.safetyByVolume[volumeId] ?? {};
+        const nextMap: Record<string, ManualFileSelectionItem> = {};
+        let excludedCount = 0;
+        for (const item of visibleFiles) {
+          const k = normalizeWinPathKey(item.path);
+          if (!k) {
+            continue;
+          }
+          const live = safetyMap[k];
+          if (
+            live?.canManualDelete === true &&
+            live.safetyClass === "ordinary_eligible_user_file"
+          ) {
+            nextMap[k] = item;
+          } else {
+            excludedCount += 1;
+          }
+        }
+        const selectedCount = Object.keys(nextMap).length;
+        const closeModal = state.activeInspection?.volumeId === volumeId;
+        return {
+          inspectSeq: state.inspectSeq + 1,
+          selectedByVolume: {
+            ...state.selectedByVolume,
+            [volumeId]: nextMap,
+          },
+          focusedFileByVolume:
+            selectedCount > 0
+              ? { ...state.focusedFileByVolume, [volumeId]: null }
+              : state.focusedFileByVolume,
+          confirmModalOpen: closeModal ? false : state.confirmModalOpen,
+          isOpeningConfirm: closeModal ? false : state.isOpeningConfirm,
+          activeInspection: closeModal ? null : state.activeInspection,
+          mixedSelectionNotice:
+            selectedCount > 0 && excludedCount > 0
+              ? `Selected ${selectedCount} verified eligible user file(s). Skipped ${excludedCount} protected, temporary, or unverified item(s).`
+              : null,
         };
       });
     },
 
     clearVolumeSelection: (volumeId) => {
-      set((state) => ({
-        selectedByVolume: {
-          ...state.selectedByVolume,
-          [volumeId]: {},
-        },
-        anchorPathKeyByVolume: {
-          ...state.anchorPathKeyByVolume,
-          [volumeId]: null,
-        },
-      }));
+      get().revokeBackendAuthorizations({ volumeId });
+      set((state) => {
+        const closeModal = state.activeInspection?.volumeId === volumeId;
+        return {
+          inspectSeq: state.inspectSeq + 1,
+          selectedByVolume: {
+            ...state.selectedByVolume,
+            [volumeId]: {},
+          },
+          anchorPathKeyByVolume: {
+            ...state.anchorPathKeyByVolume,
+            [volumeId]: null,
+          },
+          confirmModalOpen: closeModal ? false : state.confirmModalOpen,
+          isOpeningConfirm: closeModal ? false : state.isOpeningConfirm,
+          activeInspection: closeModal ? null : state.activeInspection,
+          mixedSelectionNotice: null,
+        };
+      });
     },
 
     openContextMenuForFile: async ({
@@ -255,6 +963,9 @@ export function createManualDeleteStore(
       clickedFile,
       explicitGroupFiles,
     }) => {
+      if (get().readOnlyProtectedByVolume[volumeId]) {
+        return;
+      }
       const clickedKey = normalizeWinPathKey(clickedFile.path);
       if (!clickedKey) {
         return;
@@ -271,21 +982,31 @@ export function createManualDeleteStore(
         if (existingMap[clickedKey]) {
           targetFiles = Object.values(existingMap);
         } else {
+          // NEVER pre-select `clickedFile` into `selectedByVolume` before live inspection!
           targetFiles = [clickedFile];
-          set((state) => ({
-            selectedByVolume: {
-              ...state.selectedByVolume,
-              [volumeId]: { [clickedKey]: clickedFile },
-            },
-            anchorPathKeyByVolume: {
-              ...state.anchorPathKeyByVolume,
-              [volumeId]: clickedKey,
-            },
-          }));
         }
       }
 
       const seq = get().inspectSeq + 1;
+      const profile = resolvePlatformProfile(
+        useSettingsStore.getState().appInfo,
+      );
+      if (!profile.supportsVerifiedManualDelete) {
+        set({
+          inspectSeq: seq,
+          contextMenu: {
+            x,
+            y,
+            volumeId,
+            targetFiles,
+            isInspecting: false,
+            inspection: null,
+            error: null,
+          },
+        });
+        return;
+      }
+
       set({
         inspectSeq: seq,
         contextMenu: {
@@ -304,14 +1025,47 @@ export function createManualDeleteStore(
           volumeId,
           targetFiles.map((f) => f.path),
         );
-        if (get().inspectSeq !== seq) {
+        if (
+          get().inspectSeq !== seq ||
+          get().readOnlyProtectedByVolume[volumeId]
+        ) {
+          if (inspection.sessionId) {
+            get().revokeBackendAuthorizations({
+              sessionId: inspection.sessionId,
+              volumeId,
+            });
+          }
           return;
         }
+
+        const excluded =
+          inspection.excludedTargets ??
+          inspection.targets.filter((t) => !t.canRemove);
+
         set((state) => {
+          // Prune any newly discovered blocked files out of `selectedByVolume` immediately
+          const nextSelected = { ...(state.selectedByVolume[volumeId] ?? {}) };
+          for (const ex of excluded) {
+            delete nextSelected[normalizeWinPathKey(ex.path)];
+          }
+
           if (!state.contextMenu) {
-            return state;
+            return {
+              selectedByVolume: {
+                ...state.selectedByVolume,
+                [volumeId]: nextSelected,
+              },
+            };
           }
           return {
+            selectedByVolume: {
+              ...state.selectedByVolume,
+              [volumeId]: nextSelected,
+            },
+            mixedSelectionNotice:
+              inspection.removableCount > 0 && excluded.length > 0
+                ? buildExcludedItemsNotice(excluded)
+                : state.mixedSelectionNotice,
             contextMenu: {
               ...state.contextMenu,
               isInspecting: false,
@@ -341,33 +1095,64 @@ export function createManualDeleteStore(
     },
 
     closeContextMenu: () => {
+      const prevMenu = get().contextMenu;
       set((state) => ({
         inspectSeq: state.inspectSeq + 1,
         contextMenu: null,
       }));
+      if (prevMenu) {
+        get().revokeBackendAuthorizations({
+          sessionId: prevMenu.inspection?.sessionId ?? null,
+          volumeId: prevMenu.volumeId,
+        });
+      }
     },
 
     openConfirmationFromContextMenu: () => {
       const menu = get().contextMenu;
-      if (!menu || !menu.inspection || menu.inspection.removableCount === 0) {
+      if (
+        !menu ||
+        get().readOnlyProtectedByVolume[menu.volumeId] ||
+        !menu.inspection ||
+        menu.inspection.removableCount === 0 ||
+        !menu.inspection.sessionId
+      ) {
         return;
       }
+      const excluded =
+        menu.inspection.excludedTargets ??
+        menu.inspection.targets.filter((t) => !t.canRemove);
       set({
         contextMenu: null,
         confirmModalOpen: true,
         activeInspection: menu.inspection,
+        mixedSelectionNotice: buildExcludedItemsNotice(excluded),
         error: null,
       });
     },
 
     openConfirmationForSelectedFiles: async (volumeId) => {
+      if (get().readOnlyProtectedByVolume[volumeId]) {
+        return;
+      }
       const selectedMap = get().selectedByVolume[volumeId] ?? {};
       const selectedList = Object.values(selectedMap);
-      if (selectedList.length === 0 || get().isOpeningConfirm || get().isDeleting) {
+      if (
+        selectedList.length === 0 ||
+        get().isOpeningConfirm ||
+        get().isDeleting
+      ) {
         return;
       }
 
       const seq = get().inspectSeq + 1;
+      const profile = resolvePlatformProfile(
+        useSettingsStore.getState().appInfo,
+      );
+      if (!profile.supportsVerifiedManualDelete) {
+        return;
+      }
+
       set({
         inspectSeq: seq,
         contextMenu: null,
@@ -380,15 +1165,34 @@ export function createManualDeleteStore(
           volumeId,
           selectedList.map((f) => f.path),
         );
-        if (get().inspectSeq !== seq) {
+        if (
+          get().inspectSeq !== seq ||
+          get().readOnlyProtectedByVolume[volumeId]
+        ) {
+          if (inspection.sessionId) {
+            get().revokeBackendAuthorizations({
+              sessionId: inspection.sessionId,
+              volumeId,
+            });
+          }
           return;
         }
-        if (inspection.removableCount === 0) {
+
+        const excluded =
+          inspection.excludedTargets ??
+          inspection.targets.filter((t) => !t.canRemove);
+
+        if (inspection.removableCount === 0 || !inspection.sessionId) {
           const reasonMsg =
+            excluded[0]?.blockMessage ??
             inspection.targets[0]?.blockMessage ??
-            "None of the selected files can be removed by the current Windows user.";
-          set({
+            "None of the selected files are eligible for deletion in GRAVITY.";
+          set((state) => ({
             isOpeningConfirm: false,
+            selectedByVolume: {
+              ...state.selectedByVolume,
+              [volumeId]: {},
+            },
             error: {
               name: "GravityIpcError",
               code: "PERMISSION_OR_POLICY_BLOCKED",
@@ -396,14 +1200,42 @@ export function createManualDeleteStore(
               recoverable: true,
               details: null,
             } as unknown as GravityIpcError,
-          });
+          }));
           return;
         }
-        set({
-          isOpeningConfirm: false,
-          confirmModalOpen: true,
-          activeInspection: inspection,
-          error: null,
+
+        // Remove any blocked/protected/unknown items from `selectedByVolume` and surface a fresh confirmation notice!
+        set((state) => {
+          const nextSelected = { ...(state.selectedByVolume[volumeId] ?? {}) };
+          for (const ex of excluded) {
+            delete nextSelected[normalizeWinPathKey(ex.path)];
+          }
+          // Also check by original selected paths in case canonical path differed
+          const eligibleKeySet = new Set(
+            (
+              inspection.eligibleTargets ??
+              inspection.targets.filter((t) => t.canRemove)
+            ).map((t) => normalizeWinPathKey(t.path)),
+          );
+          if (excluded.length > 0) {
+            for (const k of Object.keys(nextSelected)) {
+              if (!eligibleKeySet.has(k)) {
+                delete nextSelected[k];
+              }
+            }
+          }
+
+          return {
+            isOpeningConfirm: false,
+            confirmModalOpen: true,
+            activeInspection: inspection,
+            selectedByVolume: {
+              ...state.selectedByVolume,
+              [volumeId]: nextSelected,
+            },
+            mixedSelectionNotice: buildExcludedItemsNotice(excluded),
+            error: null,
+          };
         });
       } catch (err: unknown) {
         if (get().inspectSeq !== seq) {
@@ -420,15 +1252,22 @@ export function createManualDeleteStore(
       if (get().isDeleting) {
         return;
       }
-      set({
+      const prevInspection = get().activeInspection;
+      set((state) => ({
+        inspectSeq: state.inspectSeq + 1,
+        isOpeningConfirm: false,
         confirmModalOpen: false,
         activeInspection: null,
+      }));
+      get().revokeBackendAuthorizations({
+        sessionId: prevInspection?.sessionId ?? null,
+        volumeId: prevInspection?.volumeId ?? null,
       });
     },
 
     executeConfirmedDelete: async (options) => {
       const inspection = get().activeInspection;
-      if (!inspection || get().isDeleting) {
+      if (!inspection || !inspection.sessionId || get().isDeleting) {
         return null;
       }
 
@@ -445,8 +1284,12 @@ export function createManualDeleteStore(
           const nextSelectedMap = {
             ...(state.selectedByVolume[inspection.volumeId] ?? {}),
           };
+          const nextSafetyMap = {
+            ...(state.safetyByVolume[inspection.volumeId] ?? {}),
+          };
           for (const k of deletedKeySet) {
             delete nextSelectedMap[k];
+            delete nextSafetyMap[k];
           }
 
           let nextDeletedByScan = state.deletedByVolumeScan;
@@ -471,7 +1314,12 @@ export function createManualDeleteStore(
             isDeleting: false,
             confirmModalOpen: false,
             activeInspection: null,
+            mixedSelectionNotice: null,
             lastReport: report,
+            safetyByVolume: {
+              ...state.safetyByVolume,
+              [inspection.volumeId]: nextSafetyMap,
+            },
             selectedByVolume: {
               ...state.selectedByVolume,
               [inspection.volumeId]: nextSelectedMap,
@@ -496,6 +1344,7 @@ export function createManualDeleteStore(
       }
     },
 
+    dismissMixedSelectionNotice: () => set({ mixedSelectionNotice: null }),
     dismissReport: () => set({ lastReport: null }),
     dismissError: () => set({ error: null }),
   }));

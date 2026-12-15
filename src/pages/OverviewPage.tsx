@@ -5,8 +5,10 @@ import {
   ChevronRight,
   LayoutGrid,
   Loader2,
+  Lock,
   Orbit,
   Scan,
+  ShieldAlert,
   Sparkles,
   X,
 } from "lucide-react";
@@ -21,10 +23,17 @@ import {
 } from "../components/orbit/OrbitVisuals";
 import { ErrorBanner } from "../components/ui/ErrorBanner";
 import type { CleanupPreviewSummary } from "../types/cleanup";
+import {
+  formatNonProtectedFileBadge,
+  normalizeWinPathKey,
+  useManualDeleteStore,
+} from "../features/cleanup/manualDeleteStore";
 import type { VolumeDetectiveView } from "../features/detective/detectiveStore";
 import { useExplorerStore } from "../features/explorer/explorerStore";
+import { useSettingsStore } from "../features/settings/settingsStore";
 import { useEffectiveReducedMotion } from "../features/settings/useReducedMotion";
 import type { VolumeSummaryView } from "../features/summary/summaryStore";
+import { resolvePlatformProfile } from "../services/platform/platform";
 import {
   formatBytes,
   formatBytesCompact,
@@ -36,7 +45,7 @@ import type {
   VolumeInfo,
   VolumeObservation,
 } from "../types/drive";
-import type { LargestFileItem } from "../types/explorer";
+import type { LargestFileItem, LargestFilesScope } from "../types/explorer";
 import type { GravityIpcError } from "../types/ipc";
 import type { MonitoringStatusSnapshot } from "../types/monitoring";
 import type { RunwayForecast } from "../types/runway";
@@ -305,14 +314,42 @@ export function OverviewPage({
   onFindTemporaryFiles,
 }: OverviewPageProps) {
   const reducedMotion = useEffectiveReducedMotion(settings.motionPreference);
+  const appInfo = useSettingsStore((s) => s.appInfo);
+  const platformProfile = resolvePlatformProfile(appInfo);
   const [heroMode, setHeroMode] = useState<OrbitHeroMode>(loadInitialHeroMode);
   const [shelfTab, setShelfTab] = useState<MyDriveShelfTab>("top_folders");
+  const [largestScope, setLargestScope] =
+    useState<LargestFilesScope>("user_files");
   const [hoveredFolderName, setHoveredFolderName] = useState<string | null>(
     null,
   );
 
   const largestFilesByVolume = useExplorerStore((s) => s.largestFilesByVolume);
   const loadLargestFiles = useExplorerStore((s) => s.loadLargestFiles);
+  const safetyByVolume = useManualDeleteStore((s) => s.safetyByVolume);
+  const checkingPathsByVolume = useManualDeleteStore(
+    (s) => s.checkingPathsByVolume,
+  );
+  const inspectVisibleFilesSafety = useManualDeleteStore(
+    (s) => s.inspectVisibleFilesSafety,
+  );
+  const setReadOnlyProtectedView = useManualDeleteStore(
+    (s) => s.setReadOnlyProtectedView,
+  );
+  const revokeBackendAuthorizations = useManualDeleteStore(
+    (s) => s.revokeBackendAuthorizations,
+  );
+
+  const handleSelectOverviewLargestScope = (nextScope: LargestFilesScope) => {
+    setLargestScope(nextScope);
+    if (selectedVolumeId !== null) {
+      setReadOnlyProtectedView(
+        selectedVolumeId,
+        nextScope === "system_and_protected",
+      );
+      revokeBackendAuthorizations({ volumeId: selectedVolumeId });
+    }
+  };
 
   const handleSetHeroMode = (next: OrbitHeroMode) => {
     setHeroMode(next);
@@ -355,19 +392,70 @@ export function OverviewPage({
       selectedVolumeId !== null &&
       activeScanId !== null &&
       hasNestedTree &&
-      largestView?.scanId !== activeScanId &&
+      (largestView?.scanId !== activeScanId ||
+        largestView?.scope !== largestScope) &&
       !largestView?.isLoading
     ) {
-      void loadLargestFiles(selectedVolumeId, activeScanId, null, 100);
+      void loadLargestFiles(
+        selectedVolumeId,
+        activeScanId,
+        null,
+        100,
+        largestScope,
+      );
     }
   }, [
     shelfTab,
+    largestScope,
     selectedVolumeId,
     activeScanId,
     hasNestedTree,
     largestView?.scanId,
+    largestView?.scope,
     largestView?.isLoading,
     loadLargestFiles,
+  ]);
+
+  const liveSafetyForVolume = useMemo(
+    () =>
+      selectedVolumeId !== null ? (safetyByVolume[selectedVolumeId] ?? {}) : {},
+    [safetyByVolume, selectedVolumeId],
+  );
+  const checkingForVolume = useMemo(
+    () =>
+      selectedVolumeId !== null
+        ? (checkingPathsByVolume[selectedVolumeId] ?? {})
+        : {},
+    [checkingPathsByVolume, selectedVolumeId],
+  );
+
+  useEffect(() => {
+    if (
+      shelfTab !== "largest_files" ||
+      largestScope === "system_and_protected" ||
+      selectedVolumeId === null ||
+      activeScanId === null ||
+      !largestView ||
+      largestView.scanId !== activeScanId ||
+      largestView.scope !== largestScope
+    ) {
+      return;
+    }
+    const visiblePaths = largestView.items.slice(0, 4).map((f) => f.path);
+    if (visiblePaths.length > 0) {
+      void inspectVisibleFilesSafety(
+        selectedVolumeId,
+        activeScanId,
+        visiblePaths,
+      );
+    }
+  }, [
+    activeScanId,
+    inspectVisibleFilesSafety,
+    largestScope,
+    largestView,
+    selectedVolumeId,
+    shelfTab,
   ]);
 
   const topFolders = useMemo(
@@ -671,6 +759,15 @@ export function OverviewPage({
                         {formatBytesCompact(cap.totalBytes, unitSystem)} total
                       </span>
                     </div>
+
+                    {selectedVolume?.capacityNote ? (
+                      <p
+                        data-testid="volume-capacity-note"
+                        className="text-[11px] leading-snug text-[#8C95B1]"
+                      >
+                        {selectedVolume.capacityNote}
+                      </p>
+                    ) : null}
                   </div>
                 </div>
               ) : selectedVolume ? (
@@ -684,12 +781,12 @@ export function OverviewPage({
                       : selectedVolume.unavailableReason === "media_not_present"
                         ? "No media in drive"
                         : selectedVolume.unavailableReason === "access_denied"
-                          ? "Access denied by Windows"
-                          : "Windows capacity unavailable"}
+                          ? `Access denied by ${platformProfile.osDisplayName}`
+                          : `${platformProfile.osDisplayName} capacity unavailable`}
                   </div>
                   <p className="mt-1 text-[#A2ABC2]">
                     {selectedVolume.statusMessage ??
-                      "Windows could not read free space on this volume under standard user permissions."}
+                      `${platformProfile.osDisplayName} could not read free space on this volume under standard user permissions.`}
                   </p>
                   {selectedVolume.callerAvailableFreeBytes !== null ? (
                     <p className="mt-1.5 font-mono text-[#D5DCF0] tabular-nums">
@@ -1115,7 +1212,7 @@ export function OverviewPage({
                     : "font-medium text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
                 }`}
               >
-                <span>Largest files</span>
+                <span>Large user files</span>
                 {shelfTab === "largest_files" ? (
                   <span
                     aria-hidden="true"
@@ -1125,22 +1222,61 @@ export function OverviewPage({
               </button>
             </div>
 
-            {usableScanSummary ? (
-              <button
-                type="button"
-                onClick={() => {
-                  if (shelfTab === "largest_files" && onOpenLargestFilesAll) {
-                    onOpenLargestFilesAll();
-                  } else {
-                    onOpenExplorer();
-                  }
-                }}
-                className="inline-flex cursor-pointer items-center gap-1 pb-2 text-xs font-semibold text-[var(--color-accent-text)] hover:underline"
-              >
-                <span>View all</span>
-                <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            ) : null}
+            <div className="flex flex-wrap items-center gap-2.5 pb-2">
+              {shelfTab === "largest_files" &&
+              usableScanSummary?.hasNestedTree ? (
+                <div
+                  role="group"
+                  aria-label="Largest files safety filter"
+                  className="inline-flex items-center rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-0.5 text-[11px]"
+                >
+                  {(
+                    [
+                      { id: "user_files", label: "Large user files" },
+                      { id: "all_files", label: "All files" },
+                      {
+                        id: "system_and_protected",
+                        label: "System & protected",
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = largestScope === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => handleSelectOverviewLargestScope(opt.id)}
+                        className={`cursor-pointer rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                          active
+                            ? "bg-[var(--color-accent-soft)] text-[var(--color-text-primary)]"
+                            : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              {usableScanSummary ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (shelfTab === "largest_files" && onOpenLargestFilesAll) {
+                      onOpenLargestFilesAll();
+                    } else {
+                      onOpenExplorer();
+                    }
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 text-xs font-semibold text-[var(--color-accent-text)] hover:underline"
+                >
+                  <span>View all</span>
+                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
           </div>
 
           {shelfTab === "top_folders" ? (
@@ -1216,41 +1352,121 @@ export function OverviewPage({
             </div>
           ) : largestView && largestView.items.length > 0 ? (
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-              {largestView.items.slice(0, 4).map((file) => (
-                <button
-                  key={file.path}
-                  type="button"
-                  title={`${file.path} · ${formatBytes(file.allocatedBytes, unitSystem)} estimated`}
-                  onClick={() => {
-                    if (onOpenLargestFileItem) {
-                      onOpenLargestFileItem(file);
-                    } else {
-                      onOpenExplorer();
-                    }
-                  }}
-                  className="group flex cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3.5 text-left transition-colors hover:bg-[var(--color-bg-elevated)]"
-                >
-                  <div className="flex min-w-0 items-center gap-3">
-                    <FileOrFolderBadgeIcon
-                      isDirectory={false}
-                      name={file.name}
-                      category={file.category}
-                    />
-                    <div className="min-w-0">
-                      <div className="truncate text-[13px] font-semibold text-[var(--color-text-primary)]">
-                        {file.name}
-                      </div>
-                      <div className="mt-0.5 text-xs text-[var(--color-text-secondary)] tabular-nums">
-                        {formatBytesCompact(file.allocatedBytes, unitSystem)}
+              {largestView.items.slice(0, 4).map((file) => {
+                const hint = file.safetyHint;
+                const fKey = normalizeWinPathKey(file.path);
+                const isReadOnlyScope =
+                  largestScope === "system_and_protected";
+                const liveItem = isReadOnlyScope
+                  ? undefined
+                  : liveSafetyForVolume[fKey];
+                const isProtected =
+                  isReadOnlyScope ||
+                  hint?.safetyClass === "protected" ||
+                  liveItem?.safetyClass === "protected";
+                const isChecking =
+                  !isProtected &&
+                  !liveItem &&
+                  Boolean(fKey && checkingForVolume[fKey]);
+                const isApprovedUserFile =
+                  !isProtected &&
+                  liveItem?.safetyClass === "ordinary_eligible_user_file" &&
+                  liveItem.canManualDelete === true;
+                const isCheckRequired = !isProtected && !isApprovedUserFile;
+                const statusBadge = isProtected
+                  ? (liveItem?.badgeLabel ?? hint?.badgeLabel ?? "Protected")
+                  : formatNonProtectedFileBadge(hint, liveItem, isChecking);
+                return (
+                  <button
+                    key={file.path}
+                    type="button"
+                    title={`${file.path} · ${formatBytes(file.allocatedBytes, unitSystem)} estimated · ${statusBadge}`}
+                    onClick={() => {
+                      if (onOpenLargestFileItem) {
+                        onOpenLargestFileItem(file);
+                      } else {
+                        onOpenExplorer();
+                      }
+                    }}
+                    className="group flex cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3.5 text-left transition-colors hover:bg-[var(--color-bg-elevated)]"
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <FileOrFolderBadgeIcon
+                        isDirectory={false}
+                        name={file.name}
+                        category={file.category}
+                      />
+                      <div className="min-w-0">
+                        <div className="truncate text-[13px] font-semibold text-[var(--color-text-primary)]">
+                          {file.name}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 text-xs text-[var(--color-text-secondary)] tabular-nums">
+                          <span>
+                            {formatBytesCompact(
+                              file.allocatedBytes,
+                              unitSystem,
+                            )}
+                          </span>
+                          <span aria-hidden="true">&middot;</span>
+                          <span className="inline-flex min-w-0 items-center gap-1 truncate text-[11px]">
+                            {isProtected ? (
+                              <Lock
+                                className="h-3 w-3 shrink-0 text-[var(--color-text-muted)]"
+                                aria-hidden="true"
+                              />
+                            ) : isChecking ? (
+                              <Loader2
+                                className="h-3 w-3 shrink-0 animate-spin text-[var(--color-text-muted)]"
+                                aria-hidden="true"
+                              />
+                            ) : isCheckRequired ? (
+                              <ShieldAlert
+                                className="h-3 w-3 shrink-0 text-[var(--color-warning)]"
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                            <span className="truncate">{statusBadge}</span>
+                          </span>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                </button>
-              ))}
+                  </button>
+                );
+              })}
             </div>
           ) : (
-            <div className="rounded-[var(--radius-lg)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-5 py-6 text-center text-xs text-[var(--color-text-secondary)]">
-              No individual files found in this scan.
+            <div className="space-y-2 rounded-[var(--radius-lg)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-5 py-6 text-center text-xs text-[var(--color-text-secondary)]">
+              <div>
+                {largestScope === "user_files"
+                  ? "No large ordinary user files found in this scan."
+                  : largestScope === "system_and_protected"
+                    ? "No system or protected files found in this scan."
+                    : "No individual files found in this scan."}
+              </div>
+              {largestScope === "user_files" &&
+              (largestView?.protectedFilesMatched ?? 0) > 0 ? (
+                <div>
+                  <span>
+                    {(
+                      largestView?.protectedFilesMatched ?? 0
+                    ).toLocaleString()}{" "}
+                    protected system, app, or game{" "}
+                    {largestView?.protectedFilesMatched === 1
+                      ? "file is"
+                      : "files are"}{" "}
+                    counted in Windows used space.{" "}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleSelectOverviewLargestScope("system_and_protected")
+                    }
+                    className="cursor-pointer font-semibold text-[var(--color-accent-text)] hover:underline"
+                  >
+                    Inspect System &amp; protected (read-only)
+                  </button>
+                </div>
+              ) : null}
             </div>
           )}
         </section>

@@ -7,14 +7,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Duration, SecondsFormat, TimeZone, Utc};
 
+use crate::cleanup::safety_policy::{
+    evaluate_live_file_safety, validate_directory_or_target_for_cleanup_route,
+    DirectoryPolicyPurpose, SafetyPolicyContext,
+};
 use crate::domain::cleanup::{
-    is_same_or_descendant_path_key, normalize_win_path_key, path_key_overlaps,
     CandidateFingerprint, CleanupCandidate, CleanupCategory, CleanupEntryKind, CleanupRuleId,
     CleanupSafetyLevel, CleanupScopeRoot, CleanupSkipReason, CleanupSkippedSample,
     MoveItemSkipReason, DEFAULT_TEMP_STALE_HOURS,
 };
+use crate::domain::platform::{
+    is_same_or_descendant_key, normalize_path_key_for_os, path_keys_overlap, strip_root_path_key,
+    HostOsFamily,
+};
 use crate::domain::scan::align_to_cluster_bytes;
-use crate::platform::{CleanupChildEntry, CleanupFsError, CleanupFsOps};
+use crate::platform::{
+    CleanupChildEntry, CleanupFsError, CleanupFsOps, VerifiedMoveEntryKind, VerifiedMoveTarget,
+};
 
 const WINDOWS_EPOCH_UNIX_DIFF_SECS: u64 = 11_644_473_600;
 pub const MAX_CANDIDATES_PER_PREVIEW: usize = 2_000;
@@ -172,7 +181,7 @@ pub fn filetime_100ns_to_utc(ticks_100ns: u64) -> Option<DateTime<Utc>> {
 /// modification timestamp AND (when reported by the filesystem) its creation timestamp, rejecting
 /// missing, zero, or future timestamps so newly extracted archive files with old `mtime`s are
 /// never misclassified as old. Returns `(last_modified_age_secs, last_modified_rfc3339)`.
-fn verified_stale_modified_age_secs(
+pub(crate) fn verified_stale_modified_age_secs(
     now_utc: DateTime<Utc>,
     modified_100ns: u64,
     creation_100ns: u64,
@@ -226,6 +235,8 @@ pub enum TempLocationKind {
     /// `<current_user>\AppData\Local\<App>\Temp` (`Tmp`), `<drive>\SteamLibrary\steamapps\temp`,
     /// or an explicit `Temp`/`Tmp` folder inside a user-configured Cleanup scope.
     ApplicationTempFolder,
+    /// POSIX `/tmp`, `/private/tmp`, `/var/tmp`, `/private/var/tmp`, `$TMPDIR`, or `~/.cache/tmp`.
+    PosixSystemOrUserTemp,
 }
 
 const KNOWN_TEMP_DIR_NAMES: &[&str] = &["temp", "tmp", "tempstate", "squirreltemp"];
@@ -454,13 +465,25 @@ pub fn classify_documented_disposable_temp_file(
     temp_location_label: &str,
     modified_age_secs: u64,
 ) -> HighConfidenceTempVerdict {
-    let lower = file_name.trim().to_ascii_lowercase();
+    let trimmed_orig = file_name.trim();
+    let lower = trimmed_orig.to_ascii_lowercase();
     if lower.is_empty() {
         return HighConfidenceTempVerdict::ExcludedUnrecognizedOrUncertain;
     }
 
-    // 1. Office / LibreOffice owner-lock files and hidden dot-files are never suggested.
-    if lower.starts_with("~$") || lower.starts_with(".~") || lower.starts_with('.') {
+    let is_chromium_posix_scratch = loc_kind == TempLocationKind::PosixSystemOrUserTemp
+        && trimmed_orig
+            .strip_prefix(".org.chromium.Chromium.")
+            .is_some_and(|tail| {
+                (6..=16).contains(&tail.len()) && tail.chars().all(|c| c.is_ascii_alphanumeric())
+            });
+
+    // 1. Office / LibreOffice owner-lock files and hidden dot-files are never suggested
+    //    (except narrowly documented `.org.chromium.Chromium.<alnum>` scratch files in POSIX temp).
+    if lower.starts_with("~$")
+        || lower.starts_with(".~")
+        || (lower.starts_with('.') && !is_chromium_posix_scratch)
+    {
         return HighConfidenceTempVerdict::ExcludedUnrecognizedOrUncertain;
     }
 
@@ -515,6 +538,60 @@ pub fn classify_documented_disposable_temp_file(
         return HighConfidenceTempVerdict::ExcludedBackupOrCrashDump("Excluded crash dump file.");
     }
 
+    let mod_phrase = format_last_modified_days_ago(modified_age_secs);
+
+    // POSIX temporary-file rules (`PosixSystemOrUserTemp` ONLY — read-only inspection on Linux/macOS):
+    if loc_kind == TempLocationKind::PosixSystemOrUserTemp {
+        if is_chromium_posix_scratch {
+            return HighConfidenceTempVerdict::Eligible {
+                rule_id: CleanupRuleId::PosixBrowserScratchTemp,
+                short_reason: format!(
+                    "Chromium temporary scratch file (.org.chromium.Chromium.*) in {temp_location_label} · {mod_phrase}"
+                ),
+            };
+        }
+        if let Some(digits) = lower.strip_prefix("mozilla-temp-") {
+            if (3..=16).contains(&digits.len()) && digits.chars().all(|c| c.is_ascii_digit()) {
+                return HighConfidenceTempVerdict::Eligible {
+                    rule_id: CleanupRuleId::PosixBrowserScratchTemp,
+                    short_reason: format!(
+                        "Mozilla temporary scratch file (mozilla-temp-*) in {temp_location_label} · {mod_phrase}"
+                    ),
+                };
+            }
+        }
+        if let Some(token) = trimmed_orig.strip_prefix("tmp.") {
+            let has_entropy = token.chars().any(|c| c.is_ascii_digit())
+                || (token.chars().any(|c| c.is_ascii_uppercase())
+                    && token.chars().any(|c| c.is_ascii_lowercase()));
+            if (6..=16).contains(&token.len())
+                && token.chars().all(|c| c.is_ascii_alphanumeric())
+                && has_entropy
+            {
+                return HighConfidenceTempVerdict::Eligible {
+                    rule_id: CleanupRuleId::PosixMktempFile,
+                    short_reason: format!(
+                        "POSIX mktemp scratch file (tmp.*) in {temp_location_label} · {mod_phrase}"
+                    ),
+                };
+            }
+        }
+        if let Some(stem_lower) = lower.strip_suffix(".tmp") {
+            if !stem_lower.is_empty()
+                && !stem_lower.contains('.')
+                && is_canonical_guid_hex(stem_lower)
+            {
+                return HighConfidenceTempVerdict::Eligible {
+                    rule_id: CleanupRuleId::GuidScratchTemp,
+                    short_reason: format!(
+                        "GUID scratch temp file in {temp_location_label} · {mod_phrase}"
+                    ),
+                };
+            }
+        }
+        return HighConfidenceTempVerdict::ExcludedUnrecognizedOrUncertain;
+    }
+
     // 3. Every documented Windows/runtime rule below uses a single `.tmp` suffix with no inner dots.
     //    There is NO generic `.tmp` or `.temp` fallback.
     let Some(stem_lower) = lower.strip_suffix(".tmp") else {
@@ -523,8 +600,6 @@ pub fn classify_documented_disposable_temp_file(
     if stem_lower.is_empty() || stem_lower.contains('.') {
         return HighConfidenceTempVerdict::ExcludedUnrecognizedOrUncertain;
     }
-
-    let mod_phrase = format_last_modified_days_ago(modified_age_secs);
 
     // Rule 1: Microsoft Windows Installer (`MSI<hex>.tmp`) & Cabinet (`Cab<hex>.tmp`)
     if matches!(
@@ -759,28 +834,73 @@ fn measure_plain_directory_subtree(
     SubtreeVerdict::Clean(metrics)
 }
 
-fn classify_known_temp_directory_on_mount(
+pub(crate) fn classify_known_temp_directory_on_mount_for_os(
     dir_path: &Path,
     mount_root: &Path,
     system_temp_dir: Option<&Path>,
+    current_user_profile: Option<&Path>,
+    os_family: HostOsFamily,
 ) -> Option<TempLocationKind> {
-    let key = normalize_win_path_key(dir_path);
-    let mount_key = normalize_win_path_key(mount_root);
-    let mount_prefix = format!("{mount_key}\\");
+    let key = normalize_path_key_for_os(dir_path, os_family);
+    let mount_key = normalize_path_key_for_os(mount_root, os_family);
+    if key.is_empty() || mount_key.is_empty() {
+        return None;
+    }
+
+    if os_family.is_unix() {
+        if !is_same_or_descendant_key(&key, &mount_key) || key == mount_key {
+            return None;
+        }
+        if let Some(sys_tmp) = system_temp_dir {
+            let tk = normalize_path_key_for_os(sys_tmp, os_family);
+            if !tk.is_empty()
+                && tk != mount_key
+                && is_same_or_descendant_key(&tk, &mount_key)
+                && is_same_or_descendant_key(&key, &tk)
+            {
+                return Some(TempLocationKind::PosixSystemOrUserTemp);
+            }
+        }
+        if let Some(prof) = current_user_profile {
+            let cache_tmp = prof.join(".cache").join("tmp");
+            let ctk = normalize_path_key_for_os(&cache_tmp, os_family);
+            if !ctk.is_empty()
+                && is_same_or_descendant_key(&ctk, &mount_key)
+                && is_same_or_descendant_key(&key, &ctk)
+            {
+                return Some(TempLocationKind::PosixSystemOrUserTemp);
+            }
+        }
+        let rel = strip_root_path_key(&key, &mount_key)?;
+        if mount_key == "/" {
+            for posix_tmp_root in ["tmp", "private/tmp", "var/tmp", "private/var/tmp"] {
+                if rel == posix_tmp_root || rel.starts_with(&format!("{posix_tmp_root}/")) {
+                    return Some(TempLocationKind::PosixSystemOrUserTemp);
+                }
+            }
+        } else {
+            let first = rel.split('/').find(|s| !s.is_empty());
+            if matches!(first, Some("tmp" | "Temp" | "temp")) {
+                return Some(TempLocationKind::PosixSystemOrUserTemp);
+            }
+        }
+        return None;
+    }
 
     if let Some(sys_tmp) = system_temp_dir {
-        let tk = normalize_win_path_key(sys_tmp);
+        let tk = normalize_path_key_for_os(sys_tmp, os_family);
         if !tk.is_empty()
-            && tk.starts_with(&mount_prefix)
-            && is_same_or_descendant_path_key(&key, &tk)
+            && tk != mount_key
+            && is_same_or_descendant_key(&tk, &mount_key)
+            && is_same_or_descendant_key(&key, &tk)
         {
             return Some(TempLocationKind::WindowsUserTemp);
         }
     }
 
-    let rel_after_mount = key.strip_prefix(&mount_prefix)?;
+    let rel_after_mount = strip_root_path_key(&key, &mount_key)?;
     let segs: Vec<&str> = rel_after_mount
-        .split('\\')
+        .split(['\\', '/'])
         .filter(|s| !s.is_empty())
         .collect();
     if segs.is_empty() {
@@ -819,7 +939,9 @@ fn format_scope_temp_label(
     match loc_kind {
         TempLocationKind::WindowsUserTemp => "Windows User Temp".to_string(),
         TempLocationKind::SquirrelUpdaterTemp => "SquirrelTemp".to_string(),
-        TempLocationKind::DriveTempFolder => scope_path.display().to_string(),
+        TempLocationKind::DriveTempFolder | TempLocationKind::PosixSystemOrUserTemp => {
+            scope_path.display().to_string()
+        }
         TempLocationKind::PackagedAppTempState => {
             let lower = scope_label.to_ascii_lowercase();
             if lower.ends_with("tempstate") || lower.ends_with("temp") {
@@ -849,6 +971,8 @@ pub struct ScopePreviewParams<'a> {
     pub default_quarantine_root: &'a Path,
     pub current_user_profile: Option<&'a Path>,
     pub system_temp_dir: Option<&'a Path>,
+    pub os_family: HostOsFamily,
+    pub current_uid: Option<u32>,
     pub now_utc: DateTime<Utc>,
     pub id_counter: &'a mut u64,
     pub cancel: &'a AtomicBool,
@@ -879,15 +1003,19 @@ pub fn scan_scope_read_only(params: ScopePreviewParams<'_>) -> ScopeScanStats {
         return stats;
     }
 
-    let app_key = normalize_win_path_key(params.app_local_data_dir);
-    let quar_key = normalize_win_path_key(params.quarantine_root);
-    let def_quar_key = normalize_win_path_key(params.default_quarantine_root);
+    let os_family = params.os_family;
+    let can_permanent_delete = matches!(os_family, HostOsFamily::Windows);
+    let app_key = normalize_path_key_for_os(params.app_local_data_dir, os_family);
+    let quar_key = normalize_path_key_for_os(params.quarantine_root, os_family);
+    let def_quar_key = normalize_path_key_for_os(params.default_quarantine_root, os_family);
     let temp_min_age_secs = DEFAULT_TEMP_STALE_HOURS * 3_600;
 
-    let initial_mode = if let Some(loc_kind) = classify_known_temp_directory_on_mount(
+    let initial_mode = if let Some(loc_kind) = classify_known_temp_directory_on_mount_for_os(
         &scope_path,
         params.mount_root,
         params.system_temp_dir,
+        params.current_user_profile,
+        os_family,
     ) {
         let loc_label = format_scope_temp_label(&params.scope.label, &scope_path, loc_kind);
         ScopeWalkMode::ActiveTemp {
@@ -909,10 +1037,10 @@ pub fn scan_scope_read_only(params: ScopePreviewParams<'_>) -> ScopeScanStats {
             return stats;
         }
 
-        let cur_key = normalize_win_path_key(&cur_dir);
-        if is_same_or_descendant_path_key(&cur_key, &app_key)
-            || is_same_or_descendant_path_key(&cur_key, &quar_key)
-            || is_same_or_descendant_path_key(&cur_key, &def_quar_key)
+        let cur_key = normalize_path_key_for_os(&cur_dir, os_family);
+        if is_same_or_descendant_key(&cur_key, &app_key)
+            || is_same_or_descendant_key(&cur_key, &quar_key)
+            || is_same_or_descendant_key(&cur_key, &def_quar_key)
         {
             stats.skipped_protected_count += 1;
             stats.push_sample(
@@ -948,12 +1076,12 @@ pub fn scan_scope_read_only(params: ScopePreviewParams<'_>) -> ScopeScanStats {
             let entry_name = entry.name.to_string_lossy().into_owned();
             let entry_name_lower = entry_name.to_ascii_lowercase();
             let entry_path = cur_dir.join(&entry.name);
-            let entry_key = normalize_win_path_key(&entry_path);
+            let entry_key = normalize_path_key_for_os(&entry_path, os_family);
 
             if entry_name_lower == ".gravity-quarantine"
-                || is_same_or_descendant_path_key(&entry_key, &app_key)
-                || is_same_or_descendant_path_key(&entry_key, &quar_key)
-                || is_same_or_descendant_path_key(&entry_key, &def_quar_key)
+                || is_same_or_descendant_key(&entry_key, &app_key)
+                || is_same_or_descendant_key(&entry_key, &quar_key)
+                || is_same_or_descendant_key(&entry_key, &def_quar_key)
             {
                 stats.skipped_protected_count += 1;
                 stats.push_sample(
@@ -1056,9 +1184,15 @@ pub fn scan_scope_read_only(params: ScopePreviewParams<'_>) -> ScopeScanStats {
                 stats.skipped_in_use_or_cloud_count += 1;
                 return true;
             }
-            if probe.is_system || probe.is_readonly {
+            if probe.is_system || probe.is_readonly || probe.is_immutable {
                 stats.skipped_protected_count += 1;
                 return true;
+            }
+            if let (Some(file_uid), Some(cur_uid)) = (probe.owner_uid, params.current_uid) {
+                if file_uid != cur_uid {
+                    stats.skipped_protected_count += 1;
+                    return true;
+                }
             }
             if probe.is_in_use {
                 stats.skipped_in_use_or_cloud_count += 1;
@@ -1098,7 +1232,7 @@ pub fn scan_scope_read_only(params: ScopePreviewParams<'_>) -> ScopeScanStats {
                 return true;
             };
 
-            if verify_regular_file_delete_policy(
+            if verify_regular_file_delete_policy_for_os(
                 &entry_path,
                 params.mount_root,
                 params.app_local_data_dir,
@@ -1106,6 +1240,7 @@ pub fn scan_scope_read_only(params: ScopePreviewParams<'_>) -> ScopeScanStats {
                 params.default_quarantine_root,
                 params.current_user_profile,
                 params.system_temp_dir,
+                os_family,
             )
             .is_err()
             {
@@ -1147,7 +1282,7 @@ pub fn scan_scope_read_only(params: ScopePreviewParams<'_>) -> ScopeScanStats {
                     last_modified_at: probed_mod_iso,
                     age_secs: probed_mod_age_secs,
                     has_shared_hardlinks: false,
-                    can_permanent_delete: true,
+                    can_permanent_delete,
                 },
                 mount_root: params.mount_root.to_path_buf(),
                 cluster_bytes: params.cluster_bytes,
@@ -1191,12 +1326,12 @@ pub fn scan_scope_read_only(params: ScopePreviewParams<'_>) -> ScopeScanStats {
             let entry_name = entry.name.to_string_lossy().into_owned();
             let entry_name_lower = entry_name.to_ascii_lowercase();
             let entry_path = cur_dir.join(&entry.name);
-            let entry_key = normalize_win_path_key(&entry_path);
+            let entry_key = normalize_path_key_for_os(&entry_path, os_family);
 
             if entry_name_lower == ".gravity-quarantine"
-                || is_same_or_descendant_path_key(&entry_key, &app_key)
-                || is_same_or_descendant_path_key(&entry_key, &quar_key)
-                || is_same_or_descendant_path_key(&entry_key, &def_quar_key)
+                || is_same_or_descendant_key(&entry_key, &app_key)
+                || is_same_or_descendant_key(&entry_key, &quar_key)
+                || is_same_or_descendant_key(&entry_key, &def_quar_key)
             {
                 stats.skipped_protected_count += 1;
                 stats.push_sample(
@@ -1249,10 +1384,12 @@ pub fn scan_scope_read_only(params: ScopePreviewParams<'_>) -> ScopeScanStats {
                     }
                 }
                 ScopeWalkMode::SearchForTempSubdirs { depth } => {
-                    if let Some(loc_kind) = classify_known_temp_directory_on_mount(
+                    if let Some(loc_kind) = classify_known_temp_directory_on_mount_for_os(
                         &entry_path,
                         params.mount_root,
                         params.system_temp_dir,
+                        params.current_user_profile,
+                        os_family,
                     ) {
                         let parent_label = cur_dir
                             .file_name()
@@ -1288,9 +1425,10 @@ pub fn scan_scope_read_only(params: ScopePreviewParams<'_>) -> ScopeScanStats {
 pub fn deduplicate_verified_candidates(
     mut list: Vec<VerifiedPreviewCandidate>,
 ) -> Vec<VerifiedPreviewCandidate> {
+    let os_family = HostOsFamily::current();
     list.sort_by(|a, b| {
-        let ka = normalize_win_path_key(Path::new(&a.candidate.path));
-        let kb = normalize_win_path_key(Path::new(&b.candidate.path));
+        let ka = normalize_path_key_for_os(Path::new(&a.candidate.path), os_family);
+        let kb = normalize_path_key_for_os(Path::new(&b.candidate.path), os_family);
         ka.len().cmp(&kb.len()).then_with(|| ka.cmp(&kb))
     });
 
@@ -1298,10 +1436,10 @@ pub fn deduplicate_verified_candidates(
     let mut result: Vec<VerifiedPreviewCandidate> = Vec::new();
 
     for item in list {
-        let key = normalize_win_path_key(Path::new(&item.candidate.path));
+        let key = normalize_path_key_for_os(Path::new(&item.candidate.path), os_family);
         if accepted_keys
             .iter()
-            .any(|existing| path_key_overlaps(existing, &key))
+            .any(|existing| path_keys_overlap(existing, &key))
         {
             continue;
         }
@@ -1313,13 +1451,25 @@ pub fn deduplicate_verified_candidates(
     result
 }
 
-/// Re-verifies a candidate immediately before moving it to Quarantine (TOCTOU guard).
+/// Re-verifies a candidate immediately before moving it to Quarantine (TOCTOU guard),
+/// enforcing the central file-safety policy on both raw and canonical paths and returning
+/// a `VerifiedMoveTarget` bound to the verified NTFS `(volume_serial, file_index)` identity.
 pub fn recheck_candidate_before_move(
     fs_ops: &dyn CleanupFsOps,
     verified: &VerifiedPreviewCandidate,
+    policy_ctx: &SafetyPolicyContext<'_>,
     cancel: &AtomicBool,
-) -> Result<(), (MoveItemSkipReason, String)> {
+) -> Result<VerifiedMoveTarget, (MoveItemSkipReason, String)> {
     let target_path = Path::new(&verified.candidate.path);
+
+    if let Err(msg) = validate_directory_or_target_for_cleanup_route(
+        target_path,
+        &verified.mount_root,
+        policy_ctx,
+        DirectoryPolicyPurpose::CleanupScope,
+    ) {
+        return Err((MoveItemSkipReason::ProtectedOrInvalidPath, msg));
+    }
 
     match fs_ops.verify_no_reparse_ancestors(target_path, &verified.mount_root) {
         Ok(()) => {}
@@ -1340,18 +1490,51 @@ pub fn recheck_candidate_before_move(
         }
     }
 
-    let probe = match fs_ops.probe_entry(target_path, verified.cluster_bytes, true) {
-        Ok(p) => p,
-        Err(CleanupFsError::ReparsePointDetected(msg)) => {
-            return Err((MoveItemSkipReason::ReparsePointDetected, msg));
-        }
-        Err(CleanupFsError::InUse(msg)) => {
-            return Err((MoveItemSkipReason::InUseByAnotherProcess, msg));
-        }
-        Err(other) => {
-            return Err((MoveItemSkipReason::IoError, other.to_string()));
-        }
-    };
+    let canonical =
+        match fs_ops.resolve_canonical_path_within_mount(target_path, &verified.mount_root) {
+            Ok(c) => c,
+            Err(CleanupFsError::NotFound) => {
+                return Err((
+                    MoveItemSkipReason::VanishedBeforeMove,
+                    "Item no longer exists on disk.".into(),
+                ));
+            }
+            Err(CleanupFsError::ReparsePointDetected(msg)) => {
+                return Err((MoveItemSkipReason::ReparsePointDetected, msg));
+            }
+            Err(CleanupFsError::AccessDenied(msg) | CleanupFsError::ProtectedOrUnsafe(msg)) => {
+                return Err((MoveItemSkipReason::ProtectedOrInvalidPath, msg));
+            }
+            Err(other) => {
+                return Err((MoveItemSkipReason::IoError, other.to_string()));
+            }
+        };
+
+    if let Err(msg) = validate_directory_or_target_for_cleanup_route(
+        &canonical.mount_anchored_path,
+        &verified.mount_root,
+        policy_ctx,
+        DirectoryPolicyPurpose::CleanupScope,
+    ) {
+        return Err((MoveItemSkipReason::ProtectedOrInvalidPath, msg));
+    }
+
+    let probe =
+        match fs_ops.probe_entry(&canonical.mount_anchored_path, verified.cluster_bytes, true) {
+            Ok(p) => p,
+            Err(CleanupFsError::ReparsePointDetected(msg)) => {
+                return Err((MoveItemSkipReason::ReparsePointDetected, msg));
+            }
+            Err(CleanupFsError::InUse(msg)) => {
+                return Err((MoveItemSkipReason::InUseByAnotherProcess, msg));
+            }
+            Err(CleanupFsError::AccessDenied(msg) | CleanupFsError::ProtectedOrUnsafe(msg)) => {
+                return Err((MoveItemSkipReason::ProtectedOrInvalidPath, msg));
+            }
+            Err(other) => {
+                return Err((MoveItemSkipReason::IoError, other.to_string()));
+            }
+        };
 
     if !probe.exists {
         return Err((
@@ -1359,16 +1542,16 @@ pub fn recheck_candidate_before_move(
             "Item was removed before cleanup ran.".into(),
         ));
     }
-    if probe.is_name_surrogate_reparse || probe.is_cloud_recall {
+    if probe.is_name_surrogate_reparse || probe.is_reparse || probe.is_cloud_recall {
         return Err((
             MoveItemSkipReason::ReparsePointDetected,
             "Item is a reparse point or cloud-recall file and will not be moved.".into(),
         ));
     }
-    if probe.is_system {
+    if probe.is_system || probe.is_readonly {
         return Err((
             MoveItemSkipReason::ProtectedOrInvalidPath,
-            "System-attributed item is protected from cleanup.".into(),
+            "System-attributed or read-only item is protected from quarantine moves.".into(),
         ));
     }
     if probe.is_in_use {
@@ -1386,18 +1569,62 @@ pub fn recheck_candidate_before_move(
             file_id,
             ..
         } => {
+            if probe.hardlink_count != 1 {
+                return Err((
+                    MoveItemSkipReason::ProtectedOrInvalidPath,
+                    format!(
+                        "File has {} NTFS hard links and cannot be moved to Quarantine.",
+                        probe.hardlink_count
+                    ),
+                ));
+            }
+            let Some(expected_fid) = *file_id else {
+                return Err((
+                    MoveItemSkipReason::ProtectedOrInvalidPath,
+                    "Stable NTFS file identity is missing; refusing unsafe move.".into(),
+                ));
+            };
             if probe.is_dir
+                || probe.file_id != Some(expected_fid)
                 || probe.logical_bytes != *logical_bytes
                 || probe.modified_time_100ns != *modified_time_100ns
                 || probe.creation_time_100ns != *creation_time_100ns
-                || (file_id.is_some() && probe.file_id != *file_id)
             {
                 return Err((
                     MoveItemSkipReason::ChangedSincePreview,
                     "File size, timestamp, or NTFS file identity changed after preview.".into(),
                 ));
             }
-            Ok(())
+
+            // Re-apply full route-specific live file-safety policy (`can_quarantine == true`)!
+            let live_verdict = evaluate_live_file_safety(
+                &canonical.mount_anchored_path.display().to_string(),
+                policy_ctx,
+                fs_ops,
+                verified.cluster_bytes,
+                Utc::now(),
+            );
+            if !live_verdict.item.can_quarantine {
+                return Err((
+                    MoveItemSkipReason::ProtectedOrInvalidPath,
+                    format!(
+                        "{} ({})",
+                        live_verdict.item.detail_reason, live_verdict.item.badge_label
+                    ),
+                ));
+            }
+
+            Ok(VerifiedMoveTarget {
+                volume_id: policy_ctx.expected_volume_id.to_string(),
+                mount_root: verified.mount_root.clone(),
+                kind: VerifiedMoveEntryKind::RegularFile {
+                    logical_bytes: *logical_bytes,
+                    modified_time_100ns: *modified_time_100ns,
+                    creation_time_100ns: *creation_time_100ns,
+                    file_id: expected_fid,
+                    require_single_hardlink: true,
+                },
+            })
         }
         CandidateFingerprint::Directory {
             files_count,
@@ -1407,9 +1634,16 @@ pub fn recheck_candidate_before_move(
             root_creation_time_100ns,
             root_file_id,
         } => {
+            let Some(expected_dir_fid) = *root_file_id else {
+                return Err((
+                    MoveItemSkipReason::ProtectedOrInvalidPath,
+                    "Stable NTFS directory identity is missing; refusing unsafe directory move."
+                        .into(),
+                ));
+            };
             if !probe.is_dir
                 || probe.creation_time_100ns != *root_creation_time_100ns
-                || (root_file_id.is_some() && probe.file_id != *root_file_id)
+                || probe.file_id != Some(expected_dir_fid)
             {
                 return Err((
                     MoveItemSkipReason::ChangedSincePreview,
@@ -1419,7 +1653,7 @@ pub fn recheck_candidate_before_move(
 
             match measure_plain_directory_subtree(
                 fs_ops,
-                target_path,
+                &canonical.mount_anchored_path,
                 probe.modified_time_100ns,
                 verified.cluster_bytes,
                 true,
@@ -1436,7 +1670,14 @@ pub fn recheck_candidate_before_move(
                             "Directory contents or timestamps changed after preview.".into(),
                         ))
                     } else {
-                        Ok(())
+                        Ok(VerifiedMoveTarget {
+                            volume_id: policy_ctx.expected_volume_id.to_string(),
+                            mount_root: verified.mount_root.clone(),
+                            kind: VerifiedMoveEntryKind::Directory {
+                                root_creation_time_100ns: *root_creation_time_100ns,
+                                root_file_id: expected_dir_fid,
+                            },
+                        })
                     }
                 }
                 SubtreeVerdict::ExcludedReparse => Err((
@@ -1560,6 +1801,8 @@ pub struct DriveScanParams<'a> {
     pub default_quarantine_root: &'a Path,
     pub current_user_profile: Option<&'a Path>,
     pub system_temp_dir: Option<&'a Path>,
+    pub os_family: HostOsFamily,
+    pub current_uid: Option<u32>,
     pub now_utc: DateTime<Utc>,
     pub id_counter: &'a mut u64,
     pub cancel: &'a AtomicBool,
@@ -1576,14 +1819,36 @@ pub fn verify_regular_file_delete_policy(
     current_user_profile: Option<&Path>,
     system_temp_dir: Option<&Path>,
 ) -> Result<(), String> {
-    let cand_key = normalize_win_path_key(candidate_path);
-    let mount_key = normalize_win_path_key(mount_root);
-    let app_key = normalize_win_path_key(app_local_data_dir);
-    let quar_key = normalize_win_path_key(quarantine_root);
-    let def_quar_key = normalize_win_path_key(default_quarantine_root);
+    verify_regular_file_delete_policy_for_os(
+        candidate_path,
+        mount_root,
+        app_local_data_dir,
+        quarantine_root,
+        default_quarantine_root,
+        current_user_profile,
+        system_temp_dir,
+        HostOsFamily::current(),
+    )
+}
 
-    let mount_prefix = format!("{mount_key}\\");
-    let Some(rel_after_mount) = cand_key.strip_prefix(&mount_prefix) else {
+#[allow(clippy::too_many_arguments)]
+pub fn verify_regular_file_delete_policy_for_os(
+    candidate_path: &Path,
+    mount_root: &Path,
+    app_local_data_dir: &Path,
+    quarantine_root: &Path,
+    default_quarantine_root: &Path,
+    current_user_profile: Option<&Path>,
+    system_temp_dir: Option<&Path>,
+    os_family: HostOsFamily,
+) -> Result<(), String> {
+    let cand_key = normalize_path_key_for_os(candidate_path, os_family);
+    let mount_key = normalize_path_key_for_os(mount_root, os_family);
+    let app_key = normalize_path_key_for_os(app_local_data_dir, os_family);
+    let quar_key = normalize_path_key_for_os(quarantine_root, os_family);
+    let def_quar_key = normalize_path_key_for_os(default_quarantine_root, os_family);
+
+    let Some(rel_after_mount) = strip_root_path_key(&cand_key, &mount_key) else {
         return Err(format!(
             "'{}' is outside target drive mount '{}'.",
             candidate_path.display(),
@@ -1594,12 +1859,12 @@ pub fn verify_regular_file_delete_policy(
         return Err("Drive root cannot be targeted for deletion.".into());
     }
 
-    if is_same_or_descendant_path_key(&cand_key, &app_key)
-        || is_same_or_descendant_path_key(&cand_key, &quar_key)
-        || is_same_or_descendant_path_key(&cand_key, &def_quar_key)
+    if is_same_or_descendant_key(&cand_key, &app_key)
+        || is_same_or_descendant_key(&cand_key, &quar_key)
+        || is_same_or_descendant_key(&cand_key, &def_quar_key)
         || rel_after_mount
-            .split('\\')
-            .any(|seg| seg == ".gravity-quarantine")
+            .split(['\\', '/'])
+            .any(|seg| seg.eq_ignore_ascii_case(".gravity-quarantine"))
     {
         return Err(
             "GRAVITY's own application data and Quarantine Vault are protected from deletion."
@@ -1608,46 +1873,44 @@ pub fn verify_regular_file_delete_policy(
     }
 
     let segs: Vec<&str> = rel_after_mount
-        .split('\\')
+        .split(['\\', '/'])
         .filter(|s| !s.is_empty())
         .collect();
     if segs.len() < 2 {
-        return Err(
-            "Files at the drive root are outside known Windows or application temp folders.".into(),
-        );
+        return Err("Files at the drive root are outside known temporary folders.".into());
     }
 
     let dir_segs = &segs[..segs.len() - 1];
     for &dseg in dir_segs {
-        if classify_excluded_backup_or_crash_dir(dseg).is_some() {
+        let dseg_lower = dseg.to_ascii_lowercase();
+        if classify_excluded_backup_or_crash_dir(&dseg_lower).is_some() {
             return Err(
                 "Backups and crash-dump directories are excluded from automatic cleanup.".into(),
             );
         }
     }
 
-    if let Some(&first_seg) = segs.first() {
-        if PROTECTED_DRIVE_TOP_DIRS.contains(&first_seg) {
-            return Err(format!(
-                "Protected Windows/system location ('{first_seg}') is excluded from cleanup."
-            ));
-        }
-        if first_seg == "users" {
-            let Some(profile_path) = current_user_profile else {
-                return Err(
-                    "User profile path could not be verified; refusing deletion inside Users."
-                        .into(),
-                );
-            };
-            let profile_key = normalize_win_path_key(profile_path);
-            let profile_prefix = format!("{profile_key}\\");
-            if !cand_key.starts_with(&profile_prefix) {
-                return Err(
-                    "Files inside another user's or shared Windows profile are excluded from cleanup."
-                        .into(),
-                );
+    if !os_family.is_unix() {
+        if let Some(&first_seg) = segs.first() {
+            if PROTECTED_DRIVE_TOP_DIRS.contains(&first_seg) {
+                return Err(format!(
+                    "Protected Windows/system location ('{first_seg}') is excluded from cleanup."
+                ));
             }
-            if let Some(rel_in_profile) = cand_key.strip_prefix(&profile_prefix) {
+            if first_seg == "users" {
+                let Some(profile_path) = current_user_profile else {
+                    return Err(
+                        "User profile path could not be verified; refusing deletion inside Users."
+                            .into(),
+                    );
+                };
+                let profile_key = normalize_path_key_for_os(profile_path, os_family);
+                let Some(rel_in_profile) = strip_root_path_key(&cand_key, &profile_key) else {
+                    return Err(
+                        "Files inside another user's or shared Windows profile are excluded from cleanup."
+                            .into(),
+                    );
+                };
                 let prof_segs: Vec<&str> = rel_in_profile
                     .split('\\')
                     .filter(|s| !s.is_empty())
@@ -1666,10 +1929,14 @@ pub fn verify_regular_file_delete_policy(
     let Some(parent_dir) = candidate_path.parent() else {
         return Err("File parent folder could not be verified.".into());
     };
-    let Some(loc_kind) =
-        classify_known_temp_directory_on_mount(parent_dir, mount_root, system_temp_dir)
-    else {
-        return Err("File is outside known Windows or application temporary folders.".into());
+    let Some(loc_kind) = classify_known_temp_directory_on_mount_for_os(
+        parent_dir,
+        mount_root,
+        system_temp_dir,
+        current_user_profile,
+        os_family,
+    ) else {
+        return Err("File is outside known temporary folders.".into());
     };
 
     let Some(fname) = candidate_path.file_name().and_then(|n| n.to_str()) else {
@@ -1741,18 +2008,22 @@ enum DriveWalkNode {
 /// recent files, open/locked files, backups, and crash dumps are left out of the list.
 pub fn scan_drive_read_only(params: DriveScanParams<'_>) -> DriveScanStats {
     let mut stats = DriveScanStats::default();
-    let mount_key = normalize_win_path_key(params.mount_root);
-    let app_key = normalize_win_path_key(params.app_local_data_dir);
-    let quar_key = normalize_win_path_key(params.quarantine_root);
-    let def_quar_key = normalize_win_path_key(params.default_quarantine_root);
+    let os_family = params.os_family;
+    let can_permanent_delete = matches!(os_family, HostOsFamily::Windows);
+    let mount_key = normalize_path_key_for_os(params.mount_root, os_family);
+    let app_key = normalize_path_key_for_os(params.app_local_data_dir, os_family);
+    let quar_key = normalize_path_key_for_os(params.quarantine_root, os_family);
+    let def_quar_key = normalize_path_key_for_os(params.default_quarantine_root, os_family);
 
-    let profile_key_opt = params.current_user_profile.map(normalize_win_path_key);
+    let profile_key_opt = params
+        .current_user_profile
+        .map(|p| normalize_path_key_for_os(p, os_family));
     let profile_temp_key_opt = profile_key_opt
         .as_ref()
         .map(|pk| format!(r"{pk}\appdata\local\temp"));
     let sys_temp_key_opt = params
         .system_temp_dir
-        .map(normalize_win_path_key)
+        .map(|p| normalize_path_key_for_os(p, os_family))
         .filter(|k| !k.is_empty());
 
     let mount_display = params
@@ -1763,8 +2034,69 @@ pub fn scan_drive_read_only(params: DriveScanParams<'_>) -> DriveScanStats {
     let temp_min_age_secs = DEFAULT_TEMP_STALE_HOURS * 3_600;
 
     let mut top_candidates = BoundedTopCandidates::new(MAX_CANDIDATES_PER_PREVIEW);
-    let mut dir_queue: Vec<(PathBuf, DriveWalkNode)> =
-        vec![(params.mount_root.to_path_buf(), DriveWalkNode::MountRoot)];
+    let mut dir_queue: Vec<(PathBuf, DriveWalkNode)> = Vec::new();
+    if os_family.is_unix() {
+        let mut candidate_roots: Vec<PathBuf> = Vec::new();
+        if mount_key == "/" {
+            for r in ["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"] {
+                candidate_roots.push(PathBuf::from(r));
+            }
+        } else {
+            candidate_roots.push(params.mount_root.join("tmp"));
+        }
+        if let Some(sys_tmp) = params.system_temp_dir {
+            candidate_roots.push(sys_tmp.to_path_buf());
+        }
+        if let Some(prof) = params.current_user_profile {
+            candidate_roots.push(prof.join(".cache").join("tmp"));
+        }
+        let mut seen_root_keys = Vec::new();
+        for root_dir in candidate_roots {
+            let rk = normalize_path_key_for_os(&root_dir, os_family);
+            if rk.is_empty()
+                || rk == mount_key
+                || !is_same_or_descendant_key(&rk, &mount_key)
+                || seen_root_keys
+                    .iter()
+                    .any(|existing: &String| path_keys_overlap(existing, &rk))
+            {
+                continue;
+            }
+            if params
+                .fs_ops
+                .verify_no_reparse_ancestors(&root_dir, params.mount_root)
+                .is_err()
+            {
+                continue;
+            }
+            let Ok((resolved_vid, _)) = params.fs_ops.resolve_volume_for_path(&root_dir) else {
+                continue;
+            };
+            if resolved_vid != params.volume_id {
+                continue;
+            }
+            let Ok(probe) = params.fs_ops.probe_entry(&root_dir, 4096, false) else {
+                continue;
+            };
+            if !probe.exists || !probe.is_dir || probe.is_reparse || probe.is_name_surrogate_reparse
+            {
+                continue;
+            }
+            seen_root_keys.push(rk);
+            stats.record_eligible_root(&root_dir);
+            let label = root_dir.display().to_string();
+            dir_queue.push((
+                root_dir,
+                DriveWalkNode::ActiveTemp {
+                    loc_kind: TempLocationKind::PosixSystemOrUserTemp,
+                    loc_label: label,
+                    rel_depth: 0,
+                },
+            ));
+        }
+    } else {
+        dir_queue.push((params.mount_root.to_path_buf(), DriveWalkNode::MountRoot));
+    }
 
     while let Some((cur_dir, walk_node)) = dir_queue.pop() {
         if params.cancel.load(Ordering::Relaxed) {
@@ -1772,11 +2104,11 @@ pub fn scan_drive_read_only(params: DriveScanParams<'_>) -> DriveScanStats {
             return stats;
         }
 
-        let cur_key = normalize_win_path_key(&cur_dir);
+        let cur_key = normalize_path_key_for_os(&cur_dir, os_family);
         if cur_key != mount_key
-            && (is_same_or_descendant_path_key(&cur_key, &app_key)
-                || is_same_or_descendant_path_key(&cur_key, &quar_key)
-                || is_same_or_descendant_path_key(&cur_key, &def_quar_key))
+            && (is_same_or_descendant_key(&cur_key, &app_key)
+                || is_same_or_descendant_key(&cur_key, &quar_key)
+                || is_same_or_descendant_key(&cur_key, &def_quar_key))
         {
             stats.skipped_protected_count += 1;
             stats.push_sample(
@@ -1813,12 +2145,12 @@ pub fn scan_drive_read_only(params: DriveScanParams<'_>) -> DriveScanStats {
             let entry_name = entry.name.to_string_lossy().into_owned();
             let entry_name_lower = entry_name.to_ascii_lowercase();
             let entry_path = cur_dir.join(&entry.name);
-            let entry_key = normalize_win_path_key(&entry_path);
+            let entry_key = normalize_path_key_for_os(&entry_path, os_family);
 
             if entry_name_lower == ".gravity-quarantine"
-                || is_same_or_descendant_path_key(&entry_key, &app_key)
-                || is_same_or_descendant_path_key(&entry_key, &quar_key)
-                || is_same_or_descendant_path_key(&entry_key, &def_quar_key)
+                || is_same_or_descendant_key(&entry_key, &app_key)
+                || is_same_or_descendant_key(&entry_key, &quar_key)
+                || is_same_or_descendant_key(&entry_key, &def_quar_key)
             {
                 stats.skipped_protected_count += 1;
                 stats.push_sample(
@@ -1942,14 +2274,25 @@ pub fn scan_drive_read_only(params: DriveScanParams<'_>) -> DriveScanStats {
                 );
                 return true;
             }
-            if probe.is_system || probe.is_readonly {
+            if probe.is_system || probe.is_readonly || probe.is_immutable {
                 stats.skipped_protected_count += 1;
                 stats.push_sample(
                     &entry_path,
                     CleanupSkipReason::ReadOnlyOrSystemFile,
-                    "Excluded system or read-only file.",
+                    "Excluded system, immutable, or read-only file.",
                 );
                 return true;
+            }
+            if let (Some(file_uid), Some(cur_uid)) = (probe.owner_uid, params.current_uid) {
+                if file_uid != cur_uid {
+                    stats.skipped_protected_count += 1;
+                    stats.push_sample(
+                        &entry_path,
+                        CleanupSkipReason::OtherUserProfile,
+                        "Excluded file owned by another user or system UID.",
+                    );
+                    return true;
+                }
             }
             if probe.is_in_use {
                 stats.skipped_in_use_or_cloud_count += 1;
@@ -1991,7 +2334,7 @@ pub fn scan_drive_read_only(params: DriveScanParams<'_>) -> DriveScanStats {
                 return true;
             };
 
-            if verify_regular_file_delete_policy(
+            if verify_regular_file_delete_policy_for_os(
                 &entry_path,
                 params.mount_root,
                 params.app_local_data_dir,
@@ -1999,6 +2342,7 @@ pub fn scan_drive_read_only(params: DriveScanParams<'_>) -> DriveScanStats {
                 params.default_quarantine_root,
                 params.current_user_profile,
                 params.system_temp_dir,
+                os_family,
             )
             .is_err()
             {
@@ -2040,7 +2384,7 @@ pub fn scan_drive_read_only(params: DriveScanParams<'_>) -> DriveScanStats {
                     last_modified_at: probed_mod_iso,
                     age_secs: probed_mod_age_secs,
                     has_shared_hardlinks: false,
-                    can_permanent_delete: true,
+                    can_permanent_delete,
                 },
                 mount_root: params.mount_root.to_path_buf(),
                 cluster_bytes: params.cluster_bytes,
@@ -2089,13 +2433,13 @@ pub fn scan_drive_read_only(params: DriveScanParams<'_>) -> DriveScanStats {
             let entry_name = entry.name.to_string_lossy().into_owned();
             let entry_name_lower = entry_name.to_ascii_lowercase();
             let entry_path = cur_dir.join(&entry.name);
-            let entry_key = normalize_win_path_key(&entry_path);
+            let entry_key = normalize_path_key_for_os(&entry_path, os_family);
 
             // 1. Always exclude GRAVITY's own data & Quarantine Vault directories themselves
             if entry_name_lower == ".gravity-quarantine"
-                || is_same_or_descendant_path_key(&entry_key, &app_key)
-                || is_same_or_descendant_path_key(&entry_key, &quar_key)
-                || is_same_or_descendant_path_key(&entry_key, &def_quar_key)
+                || is_same_or_descendant_key(&entry_key, &app_key)
+                || is_same_or_descendant_key(&entry_key, &quar_key)
+                || is_same_or_descendant_key(&entry_key, &def_quar_key)
             {
                 stats.skipped_protected_count += 1;
                 stats.push_sample(
@@ -2151,9 +2495,9 @@ pub fn scan_drive_read_only(params: DriveScanParams<'_>) -> DriveScanStats {
 
             // 5. Traverse ONLY toward known Windows and application temporary locations
             let is_exact_sys_temp = sys_temp_key_opt.as_ref().is_some_and(|tk| entry_key == *tk);
-            let is_sys_temp_strict_ancestor = sys_temp_key_opt.as_ref().is_some_and(|tk| {
-                entry_key != *tk && is_same_or_descendant_path_key(tk, &entry_key)
-            });
+            let is_sys_temp_strict_ancestor = sys_temp_key_opt
+                .as_ref()
+                .is_some_and(|tk| entry_key != *tk && is_same_or_descendant_key(tk, &entry_key));
 
             let next_node: Option<(DriveWalkNode, bool)> = match &walk_node {
                 DriveWalkNode::MountRoot => {

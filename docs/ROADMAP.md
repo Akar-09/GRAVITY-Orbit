@@ -1,0 +1,12 @@
+# GRAVITY — Product Roadmap
+
+| Phase | Name | Scope & Key Deliverables | Status |
+| :--- | :--- | :--- | :--- |
+| **Phase 01** | **Product Foundation, Architecture & Premium UI** | Tauri v2 + Rust + React + strict TS desktop shell, read-only Win32 local drive metrics, circular capacity chart, reusable free-space history chart (`24h`/`7d`/`30d`/`All` with truthful empty state), 6-page foundation, functional SQLite-persisted Settings, versioned schema (`settings`, `volumes`, `volume_observations`). | Completed |
+| **Phase 02** | **High-Speed Storage Scanning Engine** | Asynchronous, cancellable multi-threaded Rust filesystem scanner under standard privileges, progress streaming, permission/reparse-point handling, neutral Windows used-space comparison, and scan summary persistence. | Completed |
+| **Phase 03** | **Interactive Storage Map & Explorer** | Clickable ECharts SVG treemap, synchronized keyboard-accessible drill-down Explorer table, breadcrumbs, file-type categorization & filtering, and compact latest-tree SQLite v3 persistence. | Completed |
+| **Phase 04** | **Historical Snapshots & Storage Detective** | Point-in-time scan snapshots with `zlib` compression & bounded retention, deterministic evidentiary snapshot diff engine, baseline-aware History, and Storage Detective growth/shrinkage explanations. | **Completed** |
+| **Phase 05** | **Background Monitoring & Alerts** | Lightweight scheduled volume observation sampling, live population of the free-space history chart, sudden-drop detection, and non-intrusive Windows notifications. | **Completed** |
+| **Phase 06** | **Safe Cleanup & Runway Prediction** | Auditable cleanup candidates (temp caches, recycle bin, duplicate/stale build artifacts) with safety ratings, Quarantine/Recycle-Bin protection, and free-space depletion forecasting. | **Completed** |
+| **Phase 07** | **Optional AI Storage Summaries** | Strictly opt-in local model or user-supplied API-key explanations summarizing complex multi-folder growth trends without sending file trees to external servers by default. | **Completed** |
+| **Phase 08** | **Optimization, Hardening & Installer Packaging** | Memory/startup profiling, scanner hot-loop optimization, Authenticode signing prerequisites, tray-safe per-user NSIS Windows installer (`v1.0.0`, `UNSIGNED`), SHA-256 checksum, release notes, and verification report *(publishing paused awaiting approval)*. | **Completed** |

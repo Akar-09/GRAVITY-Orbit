@@ -6,6 +6,7 @@ import {
   Folder,
   FolderOpen,
   Loader2,
+  Lock,
   Plus,
   RotateCcw,
   Scan,
@@ -25,16 +26,20 @@ import { Card } from "../components/ui/Card";
 import { EmptyState } from "../components/ui/EmptyState";
 import { ErrorBanner } from "../components/ui/ErrorBanner";
 import { CleanupApprovalModal } from "../features/cleanup/CleanupApprovalModal";
+import { useCleanupStore } from "../features/cleanup/cleanupStore";
 import { useManualDeleteStore } from "../features/cleanup/manualDeleteStore";
 import { PermanentDeleteModal } from "../features/cleanup/PermanentDeleteModal";
 import { RestoreConflictModal } from "../features/cleanup/RestoreConflictModal";
 import { RunwayForecastCard } from "../features/cleanup/RunwayForecastCard";
+import { useExplorerStore } from "../features/explorer/explorerStore";
+import { useSettingsStore } from "../features/settings/settingsStore";
 import {
   formatBytes,
   formatBytesCompact,
   formatSignedBytes,
 } from "../services/format/bytes";
 import { formatObservedDateTime } from "../services/format/time";
+import { resolvePlatformProfile } from "../services/platform/platform";
 import type {
   CleanupBatchReport,
   CleanupCandidate,
@@ -114,6 +119,10 @@ function formatFriendlyRuleSource(ruleId: CleanupRuleId): string {
       return "App updater";
     case "guid_scratch_temp":
       return "App scratch file";
+    case "posix_mktemp_file":
+      return "POSIX mktemp scratch";
+    case "posix_browser_scratch_temp":
+      return "Browser scratch file";
     default:
       return "Temporary item";
   }
@@ -126,10 +135,13 @@ function formatAgeShort(ageSecs: number): string {
     : `last modified ${days} days ago`;
 }
 
-function formatScanSkipReasonLabel(reason: CleanupSkipReason): string {
+function formatScanSkipReasonLabel(
+  reason: CleanupSkipReason,
+  osDisplayName = "Windows",
+): string {
   switch (reason) {
     case "protected_system_location":
-      return "Protected Windows Location";
+      return `Protected ${osDisplayName} Location`;
     case "other_user_profile":
       return "Other User Profile";
     case "gravity_data_or_vault":
@@ -253,14 +265,31 @@ export function CleanupPage({
   const [scopeDraft, setScopeDraft] = useState("");
   const [vaultDraft, setVaultDraft] = useState("");
   const [showCustomVaultInput, setShowCustomVaultInput] = useState(false);
-  const [approvalOpen, setApprovalOpen] = useState(false);
-  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [restoreToFolderTarget, setRestoreToFolderTarget] =
     useState<QuarantineItemRecord | null>(null);
   const [restoreFolderDraft, setRestoreFolderDraft] = useState("");
+  const activeModalKind = useCleanupStore((s) => s.activeModalKind);
+  const activeConfirmation = useCleanupStore((s) => s.activeConfirmation);
+  const isPreparingConfirmation = useCleanupStore(
+    (s) => s.isPreparingConfirmation,
+  );
+  const openCleanupConfirmation = useCleanupStore(
+    (s) => s.openCleanupConfirmation,
+  );
+  const cancelCleanupConfirmation = useCleanupStore(
+    (s) => s.cancelCleanupConfirmation,
+  );
   const openContextMenuForFile = useManualDeleteStore(
     (s) => s.openContextMenuForFile,
   );
+  const showInExplorer = useExplorerStore((s) => s.showInExplorer);
+  const appInfo = useSettingsStore((s) => s.appInfo);
+  const platformProfile = resolvePlatformProfile(appInfo);
+  const isCleanupDeleteSupported =
+    platformProfile.supportsVerifiedCleanupDelete;
+  const isQuarantineSupported = platformProfile.supportsVerifiedQuarantine;
+  const isDestructiveCleanupSupported =
+    isCleanupDeleteSupported || isQuarantineSupported;
 
   const unitSystem = settings.unitSystem;
   const isAnyCleanupOpBusy =
@@ -470,6 +499,21 @@ export function CleanupPage({
         </div>
       ) : null}
 
+      {!isDestructiveCleanupSupported &&
+      platformProfile.destructiveReadOnlyReason ? (
+        <div
+          role="note"
+          data-testid="platform-readonly-cleanup-banner"
+          className="flex items-start gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3 text-xs text-[var(--color-text-secondary)]"
+        >
+          <Lock
+            className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-text-muted)]"
+            aria-hidden="true"
+          />
+          <span>{platformProfile.destructiveReadOnlyReason}</span>
+        </div>
+      ) : null}
+
       {/* Main Master-Detail Workspace (cleanup.png & selected.png) */}
       <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
         {/* Left Column (~66%): Temporary files card */}
@@ -481,11 +525,13 @@ export function CleanupPage({
               </h2>
               <p className="text-xs text-[var(--color-text-secondary)]">
                 High-confidence disposable temporary files matching GRAVITY&rsquo;s
-                documented Windows and app temp rules (&ge; 24h old, unlocked).
+                documented {platformProfile.osDisplayName} and app temp rules (&ge;
+                24h old, unlocked).
               </p>
             </div>
 
-            {eligibleSafeTempCandidates.length > 0 ? (
+            {isDestructiveCleanupSupported &&
+            eligibleSafeTempCandidates.length > 0 ? (
               <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--color-text-primary)] tabular-nums select-none">
                 <input
                   type="checkbox"
@@ -541,9 +587,9 @@ export function CleanupPage({
                     : "this drive"}
                 </h3>
                 <p className="max-w-md text-xs text-[var(--color-text-secondary)]">
-                  Checks Windows and app temp folders using six specific,
-                  documented rules. Nothing is preselected or removed without
-                  your confirmation.
+                  {isDestructiveCleanupSupported
+                    ? "Checks Windows and app temp folders using six specific, documented rules. Nothing is preselected or removed without your confirmation."
+                    : `Read-only check of ${platformProfile.osDisplayName} temporary folders using narrowly documented rules. Found items can be revealed in ${platformProfile.fileManagerName}.`}
                 </p>
               </div>
               <Button
@@ -607,19 +653,21 @@ export function CleanupPage({
                       });
                     }}
                     className={`flex items-center justify-between gap-3 px-4 py-3 text-xs transition-colors ${
-                      checked
+                      isDestructiveCleanupSupported && checked
                         ? "bg-[var(--color-accent-soft)]"
                         : "hover:bg-[var(--color-bg-elevated)]/70"
                     }`}
                   >
                     <div className="flex min-w-0 items-center gap-3.5">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => onToggleCandidate(cand.candidateId)}
-                        aria-label={`Select ${cand.name} (${cand.path})`}
-                        className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--color-accent)]"
-                      />
+                      {isDestructiveCleanupSupported ? (
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => onToggleCandidate(cand.candidateId)}
+                          aria-label={`Select ${cand.name} (${cand.path})`}
+                          className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--color-accent)]"
+                        />
+                      ) : null}
 
                       <span
                         aria-hidden="true"
@@ -653,8 +701,31 @@ export function CleanupPage({
                       </div>
                     </div>
 
-                    <div className="shrink-0 text-right font-mono text-[13px] font-semibold text-[var(--color-text-primary)] tabular-nums">
-                      {formatBytes(cand.allocatedBytes, unitSystem)}
+                    <div className="flex shrink-0 items-center gap-2.5">
+                      {!isDestructiveCleanupSupported ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            void showInExplorer(
+                              cand.volumeId,
+                              cand.path,
+                              cand.entryKind === "file",
+                            );
+                          }}
+                          icon={
+                            <FolderOpen
+                              className="h-3.5 w-3.5"
+                              aria-hidden="true"
+                            />
+                          }
+                        >
+                          {platformProfile.revealActionLabel}
+                        </Button>
+                      ) : null}
+                      <div className="text-right font-mono text-[13px] font-semibold text-[var(--color-text-primary)] tabular-nums">
+                        {formatBytes(cand.allocatedBytes, unitSystem)}
+                      </div>
                     </div>
                   </div>
                 );
@@ -681,7 +752,10 @@ export function CleanupPage({
                           {s.path}
                         </span>
                         <Badge variant="neutral">
-                          {formatScanSkipReasonLabel(s.reason)}
+                          {formatScanSkipReasonLabel(
+                            s.reason,
+                            platformProfile.osDisplayName,
+                          )}
                         </Badge>
                       </div>
                     ))}
@@ -698,7 +772,7 @@ export function CleanupPage({
           className="lg:sticky lg:top-4 lg:col-span-4"
         >
           <Card className="space-y-4">
-            {selectedCandidates.length > 0 ? (
+            {isDestructiveCleanupSupported && selectedCandidates.length > 0 ? (
               <>
                 <div className="flex items-start justify-between gap-2.5">
                   <div className="flex min-w-0 items-center gap-3">
@@ -789,9 +863,16 @@ export function CleanupPage({
                   <Button
                     variant="primary"
                     size="lg"
-                    disabled={!canPermanentDeleteSelection}
+                    disabled={
+                      !canPermanentDeleteSelection || isPreparingConfirmation
+                    }
                     aria-label="Permanently delete selected files"
-                    onClick={() => setDeleteModalOpen(true)}
+                    onClick={() => {
+                      void openCleanupConfirmation(
+                        "permanent_delete",
+                        selectedVolume?.volumeId ?? null,
+                      );
+                    }}
                     icon={<Trash2 className="h-4 w-4" aria-hidden="true" />}
                     className="w-full"
                   >
@@ -804,11 +885,17 @@ export function CleanupPage({
                     disabled={
                       selectedCandidates.length === 0 ||
                       isAnyCleanupOpBusy ||
+                      isPreparingConfirmation ||
                       isCrossDriveVaultForSelectedVolume
                     }
                     aria-label="Move Selected to Quarantine…"
                     title="Reversible same-drive move to Quarantine Vault (generally leaves Windows free space unchanged)"
-                    onClick={() => setApprovalOpen(true)}
+                    onClick={() => {
+                      void openCleanupConfirmation(
+                        "quarantine_move",
+                        selectedVolume?.volumeId ?? null,
+                      );
+                    }}
                     icon={<Archive className="h-4 w-4" aria-hidden="true" />}
                     className="w-full text-[var(--color-accent-text)]"
                   >
@@ -835,15 +922,19 @@ export function CleanupPage({
                 </div>
 
                 <p className="text-xs leading-relaxed text-[var(--color-text-secondary)]">
-                  {preview && candidates.length > 0
-                    ? "Select temporary files to see the estimated space you could free."
-                    : "Run a read-only temporary-file check to see safe candidates you can review."}
+                  {!isDestructiveCleanupSupported
+                    ? preview && candidates.length > 0
+                      ? `Read-only inspection on ${platformProfile.osDisplayName}. Use ${platformProfile.revealActionLabel} to review any candidate or move it to ${platformProfile.trashName}.`
+                      : "Run a read-only temporary-file check to inspect documented scratch files safely."
+                    : preview && candidates.length > 0
+                      ? "Select temporary files to see the estimated space you could free."
+                      : "Run a read-only temporary-file check to see safe candidates you can review."}
                 </p>
 
                 {liveFreeBytes !== null ? (
                   <div className="flex items-center justify-between border-t border-[var(--color-border-subtle)] pt-3 text-xs tabular-nums">
                     <span className="text-[var(--color-text-secondary)]">
-                      Windows Free Space (Current)
+                      {platformProfile.osDisplayName} Free Space (Current)
                     </span>
                     <span className="font-semibold text-[var(--color-text-primary)]">
                       {formatBytes(liveFreeBytes, unitSystem)}
@@ -1020,7 +1111,8 @@ export function CleanupPage({
         </Card>
       ) : null}
 
-      {/* Quarantine Vault & Restore Section (Preserving 100% of Quarantine, Recovery & Restore workflows) */}
+      {/* Quarantine Vault & Restore Section (Preserving 100% of Quarantine, Recovery & Restore workflows on Windows) */}
+      {isQuarantineSupported || quarantineItems.length > 0 ? (
       <Card className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1274,6 +1366,7 @@ export function CleanupPage({
           </div>
         )}
       </Card>
+      ) : null}
 
       {/* Folder-Specific Cleanup Preview & Independent Runway Forecast */}
       <Card className="space-y-3">
@@ -1314,7 +1407,13 @@ export function CleanupPage({
                 void handleAddDraftScope();
               }
             }}
-            placeholder="Enter a specific Temp folder path (e.g. C:\Users\...\AppData\Local\Temp)"
+            placeholder={
+              platformProfile.osFamily === "macos"
+                ? "Enter a specific Temp folder path (e.g. /tmp or /private/var/folders/...)"
+                : platformProfile.osFamily === "linux"
+                  ? "Enter a specific Temp folder path (e.g. /tmp or /var/tmp)"
+                  : "Enter a specific Temp folder path (e.g. C:\\Users\\...\\AppData\\Local\\Temp)"
+            }
             className="min-w-[240px] flex-1 rounded-[var(--radius-sm)] border border-[var(--color-border-strong)] bg-[var(--color-bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--color-text-primary)]"
           />
           <Button
@@ -1403,22 +1502,30 @@ export function CleanupPage({
       {/* Modals */}
       {overview ? (
         <CleanupApprovalModal
-          open={approvalOpen}
+          open={activeModalKind === "quarantine_move"}
           selectedCandidates={selectedCandidates}
           quarantineVault={overview.quarantineVault}
           unitSystem={unitSystem}
           isMoving={isMoving}
-          onCancel={() => setApprovalOpen(false)}
+          isPreparing={isPreparingConfirmation}
+          canConfirm={
+            activeConfirmation !== null &&
+            activeConfirmation.operation === "quarantine_move" &&
+            activeConfirmation.confirmationId.length > 0
+          }
+          onCancel={() => {
+            cancelCleanupConfirmation(selectedVolume?.volumeId ?? null);
+          }}
           onConfirmMove={() => {
             void onConfirmMoveSelected().then(() => {
-              setApprovalOpen(false);
+              useCleanupStore.setState({ activeModalKind: null });
             });
           }}
         />
       ) : null}
 
       <PermanentDeleteModal
-        open={deleteModalOpen}
+        open={activeModalKind === "permanent_delete"}
         selectedFiles={selectedCandidates}
         driveLabel={
           selectedVolume
@@ -1427,10 +1534,18 @@ export function CleanupPage({
         }
         unitSystem={unitSystem}
         isDeleting={isDeleting}
-        onCancel={() => setDeleteModalOpen(false)}
+        isPreparing={isPreparingConfirmation}
+        canConfirm={
+          activeConfirmation !== null &&
+          activeConfirmation.operation === "permanent_delete" &&
+          activeConfirmation.confirmationId.length > 0
+        }
+        onCancel={() => {
+          cancelCleanupConfirmation(selectedVolume?.volumeId ?? null);
+        }}
         onConfirmDelete={() => {
           void onConfirmDeleteSelected().then(() => {
-            setDeleteModalOpen(false);
+            useCleanupStore.setState({ activeModalKind: null });
           });
         }}
       />

@@ -24,7 +24,30 @@ pub trait DriveProvider: Send + Sync {
             return Ok(found.clone());
         }
 
-        // Secondary match: mount point (e.g. "C:\") or drive letter (e.g. "C" or "C:")
+        // Secondary match: mount point (e.g. "C:\", "/", "/Volumes/Data") or drive letter (e.g. "C" or "C:")
+        if target.starts_with('/') {
+            let clean_target = if target == "/" {
+                "/"
+            } else {
+                target.trim_end_matches('/')
+            };
+            if let Some(found) = volumes.into_iter().find(|v| {
+                let clean_v = if v.mount_point == "/" {
+                    "/"
+                } else {
+                    v.mount_point.trim_end_matches('/')
+                };
+                if cfg!(target_os = "linux") {
+                    clean_v == clean_target
+                } else {
+                    clean_v.eq_ignore_ascii_case(clean_target)
+                }
+            }) {
+                return Ok(found);
+            }
+            return Err(AppError::VolumeNotFound(target.to_string()));
+        }
+
         let normalized_letter = target
             .trim_end_matches('\\')
             .trim_end_matches(':')
@@ -112,6 +135,9 @@ mod tests {
             unavailable_reason: None,
             status_message: None,
             observed_at: "2026-12-04T00:00:00Z".into(),
+            container_id: None,
+            capacity_note: None,
+            is_case_sensitive: None,
         };
 
         let provider = MockDriveProvider::new(vec![initial.clone()]);
@@ -150,6 +176,9 @@ mod tests {
             unavailable_reason: Some(UnavailableReason::MediaNotPresent),
             status_message: Some(UnavailableReason::MediaNotPresent.user_message().into()),
             observed_at: "2026-12-04T00:00:00Z".into(),
+            container_id: None,
+            capacity_note: None,
+            is_case_sensitive: None,
         };
 
         let provider = MockDriveProvider::new(vec![empty_reader]);

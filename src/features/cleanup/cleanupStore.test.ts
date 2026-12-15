@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CleanupService } from "../../services/ipc/cleanupApi";
 import type {
   CleanupBatchReport,
+  CleanupConfirmationSummary,
   CleanupOverviewSnapshot,
   CleanupPreviewSummary,
   QuarantineItemRecord,
@@ -204,7 +205,22 @@ describe("cleanupStore", () => {
         wasCancelled: false,
       }),
       cancelCleanupOperation: async () => true,
-      executeCleanupDelete: async (previewId, candidateIds) => {
+      prepareCleanupConfirmation: async (
+        previewId,
+        operation,
+        candidateIds,
+      ): Promise<CleanupConfirmationSummary> => ({
+        confirmationId: `cconf-${operation}-${previewId}`,
+        previewId,
+        volumeId: volId,
+        operation,
+        approvedCandidateIds: [...candidateIds],
+        totalAllocatedBytes: 1024 * 1024,
+        expiresInSecs: 300,
+      }),
+      revokeCleanupConfirmations: async () => 0,
+      executeCleanupDelete: async (confirmationId, previewId, candidateIds) => {
+        expect(confirmationId).toBe("cconf-permanent_delete-dscan-1");
         expect(previewId).toBe("dscan-1");
         expect(candidateIds).toEqual(["dcand-1", "dcand-2"]);
         return {
@@ -249,7 +265,8 @@ describe("cleanupStore", () => {
           ],
         };
       },
-      executeCleanupMove: async (_previewId, candidateIds) => {
+      executeCleanupMove: async (confirmationId, _previewId, candidateIds) => {
+        expect(confirmationId).toBe("cconf-quarantine_move-prev-1");
         expect(candidateIds).toEqual(["cand-temp"]);
         const qRec: QuarantineItemRecord = {
           itemId: "qitem-1",
@@ -391,6 +408,10 @@ describe("cleanupStore", () => {
     store.getState().selectSafeTempCandidates();
     expect(store.getState().selectedCandidateIds).toEqual({ "cand-temp": true });
 
+    // Unconfirmed execution must be a safe no-op
+    expect(await store.getState().executeApprovedMove(volId)).toBeNull();
+
+    await store.getState().openCleanupConfirmation("quarantine_move", volId);
     const batch = await store.getState().executeApprovedMove(volId);
     expect(batch?.movedItemsCount).toBe(1);
     expect(batch?.sourceFreeDeltaBytes).toBe(0);
@@ -422,6 +443,8 @@ describe("cleanupStore", () => {
 
     store.getState().toggleCandidateSelection("dcand-1");
     store.getState().toggleCandidateSelection("dcand-2");
+    expect(await store.getState().executeApprovedDelete(volId)).toBeNull();
+    await store.getState().openCleanupConfirmation("permanent_delete", volId);
     const delReport = await store.getState().executeApprovedDelete(volId);
     expect(delReport?.deletedFilesCount).toBe(1);
     expect(delReport?.skippedFilesCount).toBe(1);
@@ -531,6 +554,9 @@ describe("cleanupStore", () => {
         });
       },
       cancelCleanupOperation: async () => true,
+      prepareCleanupConfirmation: async () => {
+        throw new Error("unused");
+      },
       executeCleanupDelete: async () => {
         throw new Error("unused");
       },
@@ -575,5 +601,235 @@ describe("cleanupStore", () => {
 
     store.getState().syncActiveVolumePreview(volC);
     expect(store.getState().preview?.previewId).toBe("c-late-2");
+  });
+
+  it("revokes backend Cleanup confirmations on cancel, selection edits, drive switches, scope changes, scan invalidation, and late prepare responses while keeping cached previews browsable", async () => {
+    const volC = "vol:{c-rc3}";
+    const volD = "vol:{d-rc3}";
+    let nextConfNum = 1;
+    const activeConfs = new Set<string>();
+    const revokedCalls: Array<{
+      confirmationId?: string | null;
+      previewId?: string | null;
+      volumeId?: string | null;
+    }> = [];
+    const revokedPreviewCalls: Array<{
+      previewId?: string | null;
+      volumeId?: string | null;
+    }> = [];
+    let holdNextPrepare = false;
+    let resolveHeldPrepare!: (res: CleanupConfirmationSummary) => void;
+
+    const overviewC: CleanupOverviewSnapshot = {
+      selectedVolumeId: volC,
+      suggestedUserTempPath: "C:\\Users\\Alice\\AppData\\Local\\Temp",
+      staleBuildDays: 14,
+      quarantineVault: {
+        rootPath:
+          "C:\\Users\\Alice\\AppData\\Local\\com.gravity.storagedetective\\quarantine",
+        isCustom: false,
+        volumeId: volC,
+        mountPoint: "C:\\",
+        freeBytes: 40_000_000_000,
+        activeItemsCount: 0,
+        activeQuarantinedBytes: 0,
+      },
+      scopes: [
+        {
+          scopeId: "scope-c-1",
+          volumeId: volC,
+          rootPath: "C:\\Projects\\demo",
+          label: "demo",
+          enabled: true,
+          isAvailable: true,
+          addedAt: "2026-12-15T10:00:00.000Z",
+          lastPreviewedAt: null,
+        },
+      ],
+      quarantineItems: [],
+      latestBatch: null,
+      latestDeleteReport: null,
+      startupRecoveryNotice: null,
+      runway: SAMPLE_RUNWAY,
+    };
+
+    const mockApi: CleanupService = {
+      getCleanupOverview: async () => overviewC,
+      getVolumeRunway: async () => SAMPLE_RUNWAY,
+      pickCleanupFolder: async () => null,
+      addCleanupScope: async () => overviewC,
+      setCleanupScopeEnabled: async () => overviewC,
+      removeCleanupScope: async () => overviewC,
+      setCleanupQuarantineLocation: async () => overviewC,
+      setCleanupStaleBuildDays: async () => overviewC,
+      previewCleanupCandidates: async () => {
+        throw new Error("unused");
+      },
+      scanDriveCleanupCandidates: async (targetVol) => ({
+        previewId: `dscan-${targetVol}`,
+        generatedAt: "2026-12-15T12:00:00.000Z",
+        mode: "drive_scan",
+        outcome: "completed",
+        targetVolumeId: targetVol,
+        targetMountPoint: targetVol === volC ? "C:\\" : "D:\\",
+        volumeFreeBytesAtScan: 40_000_000_000,
+        coverageExplanation: "Checked known temp folders.",
+        staleBuildDays: 14,
+        tempStaleHours: 24,
+        scannedScopesCount: 1,
+        candidates: [
+          {
+            candidateId: "rc3-cand-1",
+            volumeId: targetVol,
+            scopeId: "drive-scan",
+            scopeLabel: "Windows User Temp",
+            path: "C:\\Users\\Alice\\AppData\\Local\\Temp\\MSI9001.tmp",
+            name: "MSI9001.tmp",
+            entryKind: "file",
+            category: "temporary_file",
+            safetyLevel: "safe_temp",
+            ruleId: "windows_installer_temp",
+            reason:
+              "Windows Installer temp file (MSI*.tmp) · last modified 4 days ago",
+            logicalBytes: 4 * 1024 * 1024,
+            allocatedBytes: 4 * 1024 * 1024,
+            filesCount: 1,
+            lastModifiedAt: "2026-12-11T12:00:00.000Z",
+            ageSecs: 4 * 86_400,
+            hasSharedHardlinks: false,
+            canPermanentDelete: true,
+          },
+        ],
+        totalAllocatedBytes: 4 * 1024 * 1024,
+        totalLogicalBytes: 4 * 1024 * 1024,
+        skippedReparseCount: 0,
+        skippedAccessDeniedCount: 0,
+        skippedInUseOrCloudCount: 0,
+        skippedHardlinkCount: 0,
+        skippedProtectedCount: 0,
+        skippedSamples: [],
+        wasCancelled: false,
+      }),
+      cancelCleanupOperation: async () => true,
+      prepareCleanupConfirmation: (previewId, operation, candidateIds) => {
+        if (holdNextPrepare) {
+          holdNextPrepare = false;
+          return new Promise<CleanupConfirmationSummary>((resolve) => {
+            resolveHeldPrepare = (summary) => {
+              if (summary.confirmationId) {
+                activeConfs.add(summary.confirmationId);
+              }
+              resolve(summary);
+            };
+          });
+        }
+        const cid = `cconf-rc3-${nextConfNum++}`;
+        activeConfs.add(cid);
+        return Promise.resolve({
+          confirmationId: cid,
+          previewId,
+          volumeId: volC,
+          operation,
+          approvedCandidateIds: [...candidateIds],
+          totalAllocatedBytes: 4 * 1024 * 1024,
+          expiresInSecs: 300,
+        });
+      },
+      revokeCleanupConfirmations: async (params) => {
+        revokedCalls.push(params ?? {});
+        if (params?.confirmationId) {
+          activeConfs.delete(params.confirmationId);
+          return 1;
+        }
+        const had = activeConfs.size;
+        activeConfs.clear();
+        return had;
+      },
+      revokeCleanupPreviewSession: async (params) => {
+        revokedPreviewCalls.push(params ?? {});
+        activeConfs.clear();
+        return true;
+      },
+      executeCleanupDelete: async () => {
+        throw new Error("must not execute after revocation");
+      },
+      executeCleanupMove: async () => {
+        throw new Error("must not execute after revocation");
+      },
+      restoreQuarantineItem: async () => {
+        throw new Error("unused");
+      },
+      inspectManualDeleteTargets: async () => {
+        throw new Error("unused");
+      },
+      executeManualDelete: async () => {
+        throw new Error("unused");
+      },
+    };
+
+    const store = createCleanupStore(mockApi);
+    store.getState().syncActiveVolumePreview(volC);
+    await store.getState().runDriveScan(volC);
+    store.getState().toggleCandidateSelection("rc3-cand-1");
+
+    // 1. Explicit cancel revokes backend confirmation
+    await store.getState().openCleanupConfirmation("quarantine_move", volC);
+    expect(store.getState().activeConfirmation?.confirmationId).toBe(
+      "cconf-rc3-1",
+    );
+    expect(activeConfs.size).toBe(1);
+    store.getState().cancelCleanupConfirmation(volC);
+    expect(store.getState().activeConfirmation).toBeNull();
+    expect(activeConfs.size).toBe(0);
+    expect(await store.getState().executeApprovedMove(volC)).toBeNull();
+
+    // 2. Selection change revokes backend confirmation
+    await store.getState().openCleanupConfirmation("permanent_delete", volC);
+    expect(activeConfs.size).toBe(1);
+    store.getState().clearCandidateSelection();
+    expect(activeConfs.size).toBe(0);
+    expect(store.getState().activeConfirmation).toBeNull();
+
+    // 3. Drive switch revokes confirmation while keeping C:'s cached read-only preview browsable
+    store.getState().toggleCandidateSelection("rc3-cand-1");
+    await store.getState().openCleanupConfirmation("permanent_delete", volC);
+    expect(activeConfs.size).toBe(1);
+    store.getState().syncActiveVolumePreview(volD);
+    expect(activeConfs.size).toBe(0);
+    expect(store.getState().activeModalKind).toBeNull();
+    store.getState().syncActiveVolumePreview(volC);
+    expect(store.getState().preview?.previewId).toBe(`dscan-${volC}`);
+    expect(store.getState().selectedCandidateIds).toEqual({});
+
+    // 4. Late prepare response arriving AFTER user cancels is immediately revoked and never reopens modal
+    store.getState().toggleCandidateSelection("rc3-cand-1");
+    holdNextPrepare = true;
+    const pendingPrepare = store
+      .getState()
+      .openCleanupConfirmation("permanent_delete", volC);
+    expect(store.getState().isPreparingConfirmation).toBe(true);
+    store.getState().cancelCleanupConfirmation(volC);
+    resolveHeldPrepare({
+      confirmationId: "cconf-rc3-late",
+      previewId: `dscan-${volC}`,
+      volumeId: volC,
+      operation: "permanent_delete",
+      approvedCandidateIds: ["rc3-cand-1"],
+      totalAllocatedBytes: 4 * 1024 * 1024,
+      expiresInSecs: 300,
+    });
+    await pendingPrepare;
+    expect(store.getState().activeConfirmation).toBeNull();
+    expect(store.getState().activeModalKind).toBeNull();
+    expect(activeConfs.has("cconf-rc3-late")).toBe(false);
+    expect(revokedCalls.some((c) => c.confirmationId === "cconf-rc3-late")).toBe(
+      true,
+    );
+
+    // 5. Scope toggle & general scan invalidation revoke preview sessions as well
+    await store.getState().toggleScopeEnabled("scope-c-1", false, volC);
+    expect(revokedPreviewCalls.length).toBeGreaterThanOrEqual(1);
+    store.getState().invalidateCleanupPreviewForScan(volC);
+    expect(store.getState().preview).toBeNull();
   });
 });

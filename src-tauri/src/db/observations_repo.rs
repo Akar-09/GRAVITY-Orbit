@@ -275,6 +275,9 @@ mod tests {
             unavailable_reason: None,
             status_message: None,
             observed_at: observed_at.to_string(),
+            container_id: None,
+            capacity_note: None,
+            is_case_sensitive: None,
         }
     }
 

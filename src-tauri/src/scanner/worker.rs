@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::{SecondsFormat, Utc};
 
 use crate::domain::drive::VolumeCapacity;
+use crate::domain::platform::encode_os_name_cow;
 use crate::domain::scan::{
     align_to_cluster_bytes, compare_estimate_with_windows_used, ScanOutcome, ScanPhaseStatus,
     ScanProgressEvent, ScanSummary, SkipReason, SkippedEntrySample, MAX_SKIPPED_SAMPLES,
@@ -376,6 +377,9 @@ where
     }
 
     let cluster_bytes = fs_reader.query_cluster_bytes(&config.mount_point);
+    let session_reader = fs_reader
+        .begin_scan_session(&config.mount_point)
+        .unwrap_or_else(|| Arc::clone(&fs_reader));
     let queue = Arc::new(SharedWorkQueue::new(config.mount_point.clone()));
     let abort_disconnected = Arc::new(AtomicBool::new(false));
     let worker_count = choose_worker_count(config.is_removable, config.worker_threads_override);
@@ -385,7 +389,7 @@ where
     let mut handles = Vec::with_capacity(worker_count);
     for idx in 0..worker_count {
         let q = Arc::clone(&queue);
-        let reader = Arc::clone(&fs_reader);
+        let reader = Arc::clone(&session_reader);
         let cancel = Arc::clone(&cancel_token);
         let disconnected = Arc::clone(&abort_disconnected);
         let m = Arc::clone(&metrics);
@@ -627,7 +631,7 @@ fn run_worker_loop(
                 metrics.maybe_emit_throttled(cfg, &dir_item.path, cancel_token, on_progress);
             }
 
-            let display_name = entry.name.to_string_lossy();
+            let (display_name, _is_non_utf8) = encode_os_name_cow(&entry.name);
 
             match entry.kind {
                 ScannedNodeKind::Directory => {
@@ -661,6 +665,9 @@ fn run_worker_loop(
                             align_to_cluster_bytes(logical_bytes, cluster_bytes)
                         }
                         FileSizingStrategy::ZeroLocalRecallOnOpen => 0,
+                        FileSizingStrategy::PrecomputedAllocated { allocated_bytes } => {
+                            allocated_bytes
+                        }
                         FileSizingStrategy::ProbeCompressedSize => {
                             let child_path = dir_item.path.join(&entry.name);
                             match fs_reader.query_allocated_bytes(&child_path) {
@@ -1170,7 +1177,15 @@ mod tests {
 
     #[test]
     fn preserves_exact_top_200_tie_breaking_and_omitted_stats_with_borrowed_hot_path() {
-        struct WideDirReader;
+        let test_mount = if cfg!(windows) {
+            PathBuf::from(r"C:\")
+        } else {
+            PathBuf::from("/mnt/wide_test")
+        };
+        let expected_mount_clone = test_mount.clone();
+        struct WideDirReader {
+            root: PathBuf,
+        }
         impl FsEntryReader for WideDirReader {
             fn query_cluster_bytes(&self, _mount_root: &Path) -> u64 {
                 4096
@@ -1183,7 +1198,7 @@ mod tests {
                 dir: &Path,
                 on_entry: &mut dyn FnMut(crate::platform::fs_reader::RawDirEntry) -> bool,
             ) -> Result<(), DirReadError> {
-                if dir == Path::new(r"C:\") {
+                if dir == self.root {
                     for idx in 0..320u64 {
                         // First 210 share identical size (8192 bytes) to exercise lexicographic tie-breaking;
                         // remaining 110 are smaller (4096 bytes) and omitted without heap string allocation.
@@ -1216,11 +1231,13 @@ mod tests {
             ScanJobConfig {
                 scan_id: "scan-wide".into(),
                 volume_id: "vol:{wide}".into(),
-                mount_point: PathBuf::from(r"C:\"),
+                mount_point: test_mount.clone(),
                 is_removable: false,
                 worker_threads_override: Some(2),
             },
-            Arc::new(WideDirReader),
+            Arc::new(WideDirReader {
+                root: expected_mount_clone,
+            }),
             Arc::new(AtomicBool::new(false)),
             || None,
             |_| {},
@@ -1232,7 +1249,10 @@ mod tests {
         assert_eq!(out.summary.skipped_samples.len(), 1);
         assert_eq!(
             out.summary.skipped_samples[0].path,
-            r"C:\Documents and Settings"
+            test_mount
+                .join("Documents and Settings")
+                .to_string_lossy()
+                .into_owned()
         );
 
         let tree = out.tree_index.expect("tree index");

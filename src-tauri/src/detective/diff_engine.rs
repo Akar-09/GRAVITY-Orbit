@@ -23,25 +23,24 @@ pub const fn signed_delta(from: u64, to: u64) -> i64 {
     }
 }
 
-fn join_rel_path(parent_rel: &str, name: &str) -> String {
+fn rel_sep_for_mount(mount_point: &str) -> char {
+    if crate::domain::platform::is_posix_rooted_str(mount_point) {
+        '/'
+    } else {
+        '\\'
+    }
+}
+
+fn join_rel_path_for_sep(parent_rel: &str, name: &str, sep: char) -> String {
     if parent_rel.is_empty() {
         name.to_string()
     } else {
-        format!("{parent_rel}\\{name}")
+        format!("{parent_rel}{sep}{name}")
     }
 }
 
 fn format_display_path(mount_point: &str, rel_path: &str) -> String {
-    let root = if mount_point.ends_with('\\') {
-        mount_point.to_string()
-    } else {
-        format!("{mount_point}\\")
-    };
-    if rel_path.is_empty() {
-        root
-    } else {
-        format!("{root}{rel_path}")
-    }
+    crate::domain::platform::join_mount_and_relative_display(mount_point, rel_path)
 }
 
 fn direct_own_allocated(dir: &DirNode, tree: &ScanTreeIndex) -> u64 {
@@ -89,10 +88,23 @@ struct NamePairMatch {
     only_right: Vec<usize>,
 }
 
+fn allow_case_fold_for_mount(mount_point: &str) -> bool {
+    // Only fold ASCII case on Windows paths; POSIX mounts (Linux AND case-sensitive APFS on macOS)
+    // match exact-case siblings strictly so `Report.tar` and `report.tar` never collide.
+    !crate::domain::platform::is_posix_rooted_str(mount_point)
+}
+
 /// Pairs sibling names across two snapshots:
-/// 1. Exact case matches first (so WSL case-sensitive siblings like `Foo` and `foo` stay distinct).
-/// 2. Case-folded Windows match (`to_lowercase()`) when unambiguous among remaining items.
-fn pair_names<L, R, FL, FR>(left: &[L], right: &[R], left_name: FL, right_name: FR) -> NamePairMatch
+/// 1. Exact case matches first (so case-sensitive siblings like `Foo` and `foo` stay distinct).
+/// 2. Case-folded match (`to_lowercase()`) only when `allow_case_fold` is true (Windows / default APFS)
+///    and unambiguous among remaining items.
+fn pair_names<L, R, FL, FR>(
+    left: &[L],
+    right: &[R],
+    allow_case_fold: bool,
+    left_name: FL,
+    right_name: FR,
+) -> NamePairMatch
 where
     FL: Fn(&L) -> &str,
     FR: Fn(&R) -> &str,
@@ -117,39 +129,41 @@ where
         }
     }
 
-    // Pass 2: case-folded Windows match when unique among remaining unmatched items
-    let mut left_folded_counts: HashMap<String, usize> = HashMap::new();
-    for (li, item) in left.iter().enumerate() {
-        if !used_left[li] {
-            *left_folded_counts
-                .entry(left_name(item).to_lowercase())
-                .or_insert(0) += 1;
+    if allow_case_fold {
+        // Pass 2: case-folded match when unique among remaining unmatched items
+        let mut left_folded_counts: HashMap<String, usize> = HashMap::new();
+        for (li, item) in left.iter().enumerate() {
+            if !used_left[li] {
+                *left_folded_counts
+                    .entry(left_name(item).to_lowercase())
+                    .or_insert(0) += 1;
+            }
         }
-    }
-    let mut right_folded_map: HashMap<String, Vec<usize>> = HashMap::new();
-    for (ri, item) in right.iter().enumerate() {
-        if !used_right[ri] {
-            right_folded_map
-                .entry(right_name(item).to_lowercase())
-                .or_default()
-                .push(ri);
+        let mut right_folded_map: HashMap<String, Vec<usize>> = HashMap::new();
+        for (ri, item) in right.iter().enumerate() {
+            if !used_right[ri] {
+                right_folded_map
+                    .entry(right_name(item).to_lowercase())
+                    .or_default()
+                    .push(ri);
+            }
         }
-    }
 
-    for (li, item) in left.iter().enumerate() {
-        if used_left[li] {
-            continue;
-        }
-        let key = left_name(item).to_lowercase();
-        if left_folded_counts.get(&key).copied().unwrap_or(0) != 1 {
-            continue;
-        }
-        if let Some(r_list) = right_folded_map.get(&key) {
-            if r_list.len() == 1 && !used_right[r_list[0]] {
-                let ri = r_list[0];
-                used_left[li] = true;
-                used_right[ri] = true;
-                matched.push((li, ri));
+        for (li, item) in left.iter().enumerate() {
+            if used_left[li] {
+                continue;
+            }
+            let key = left_name(item).to_lowercase();
+            if left_folded_counts.get(&key).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            if let Some(r_list) = right_folded_map.get(&key) {
+                if r_list.len() == 1 && !used_right[r_list[0]] {
+                    let ri = r_list[0];
+                    used_left[li] = true;
+                    used_right[ri] = true;
+                    matched.push((li, ri));
+                }
             }
         }
     }
@@ -299,7 +313,15 @@ impl<'a> DiffCollector<'a> {
             .filter(|d| !d.vanished)
             .collect();
 
-        let pairing = pair_names(&a_children, &b_children, |d| &d.name, |d| &d.name);
+        let sep = rel_sep_for_mount(self.display_mount);
+        let allow_fold = allow_case_fold_for_mount(self.display_mount);
+        let pairing = pair_names(
+            &a_children,
+            &b_children,
+            allow_fold,
+            |d| &d.name,
+            |d| &d.name,
+        );
 
         let a_own_alloc = direct_own_allocated(a_dir, self.from_tree);
         let b_own_alloc = direct_own_allocated(b_dir, self.to_tree);
@@ -355,7 +377,7 @@ impl<'a> DiffCollector<'a> {
         for &(li, ri) in &pairing.matched {
             let ca = a_children[li];
             let cb = b_children[ri];
-            let child_rel = join_rel_path(rel_path, &cb.name);
+            let child_rel = join_rel_path_for_sep(rel_path, &cb.name, sep);
             let pass_origin = if ca.subtree_allocated_bytes != cb.subtree_allocated_bytes
                 || ca.is_traversable() != cb.is_traversable()
             {
@@ -372,7 +394,7 @@ impl<'a> DiffCollector<'a> {
 
         for &li in &pairing.only_left {
             let ca = a_children[li];
-            let child_rel = join_rel_path(rel_path, &ca.name);
+            let child_rel = join_rel_path_for_sep(rel_path, &ca.name, sep);
             let ambiguous_skip = could_be_skipped_in(b_dir, &ca.name) || !ca.is_traversable();
             let sub = self.walk_unmatched_dir(
                 ca,
@@ -390,7 +412,7 @@ impl<'a> DiffCollector<'a> {
 
         for &ri in &pairing.only_right {
             let cb = b_children[ri];
-            let child_rel = join_rel_path(rel_path, &cb.name);
+            let child_rel = join_rel_path_for_sep(rel_path, &cb.name, sep);
             let ambiguous_skip = could_be_skipped_in(a_dir, &cb.name) || !cb.is_traversable();
             let sub = self.walk_unmatched_dir(
                 cb,
@@ -565,7 +587,8 @@ impl<'a> DiffCollector<'a> {
             && non_zero_or_skipped_children.len() == 1
         {
             let only_child = non_zero_or_skipped_children[0];
-            let child_rel = join_rel_path(rel_path, &only_child.name);
+            let sep = rel_sep_for_mount(self.display_mount);
+            let child_rel = join_rel_path_for_sep(rel_path, &only_child.name, sep);
             let origin = collapsed_from.unwrap_or(rel_path);
             return self.walk_unmatched_dir(
                 only_child,
@@ -695,7 +718,12 @@ fn deduplicate_nested_hotspots(
             }
             let anc = &items[i];
             let desc = &items[j];
-            let anc_prefix = format!("{}\\", anc.relative_path.to_lowercase());
+            let sep = if anc.display_path.starts_with('/') {
+                '/'
+            } else {
+                '\\'
+            };
+            let anc_prefix = format!("{}{sep}", anc.relative_path.to_lowercase());
             if desc.relative_path.to_lowercase().starts_with(&anc_prefix) {
                 let anc_abs = anc.allocated_delta_bytes.unsigned_abs();
                 let desc_abs = desc.allocated_delta_bytes.unsigned_abs();
@@ -938,7 +966,11 @@ fn resolve_relative_folder<'a>(
             .collect();
 
         let exact = children.iter().copied().find(|d| d.name == *seg);
+        let allow_fold = allow_case_fold_for_mount(&tree.mount_point);
         let found = exact.or_else(|| {
+            if !allow_fold {
+                return None;
+            }
             let folded = seg.to_lowercase();
             let mut matches = children
                 .iter()
@@ -1015,18 +1047,30 @@ pub fn inspect_snapshot_diff_folder(
     } else {
         side_a.canonical_segments.clone()
     };
-    let current_rel = canonical_segments.join("\\");
+    let sep = rel_sep_for_mount(&to_snapshot.mount_point_at_scan);
+    let sep_str = if sep == '/' { "/" } else { "\\" };
+    let current_rel = canonical_segments.join(sep_str);
     let parent_rel = if canonical_segments.is_empty() {
         None
     } else {
-        Some(canonical_segments[..canonical_segments.len() - 1].join("\\"))
+        Some(canonical_segments[..canonical_segments.len() - 1].join(sep_str))
     };
 
-    let root_label = if to_snapshot.mount_point_at_scan.ends_with('\\') {
-        to_snapshot.mount_point_at_scan.clone()
-    } else {
-        format!("{}\\", to_snapshot.mount_point_at_scan)
-    };
+    let root_label =
+        if crate::domain::platform::is_posix_rooted_str(&to_snapshot.mount_point_at_scan) {
+            if to_snapshot.mount_point_at_scan == "/" {
+                "/".to_string()
+            } else {
+                to_snapshot
+                    .mount_point_at_scan
+                    .trim_end_matches('/')
+                    .to_string()
+            }
+        } else if to_snapshot.mount_point_at_scan.ends_with('\\') {
+            to_snapshot.mount_point_at_scan.clone()
+        } else {
+            format!("{}\\", to_snapshot.mount_point_at_scan)
+        };
     let mut breadcrumbs = Vec::with_capacity(canonical_segments.len() + 1);
     breadcrumbs.push(DiffBreadcrumbSegment {
         relative_path: String::new(),
@@ -1034,7 +1078,7 @@ pub fn inspect_snapshot_diff_folder(
     });
     let mut running_rel = String::new();
     for seg in &canonical_segments {
-        running_rel = join_rel_path(&running_rel, seg);
+        running_rel = join_rel_path_for_sep(&running_rel, seg, sep);
         breadcrumbs.push(DiffBreadcrumbSegment {
             relative_path: running_rel.clone(),
             label: seg.clone(),
@@ -1105,12 +1149,19 @@ pub fn inspect_snapshot_diff_folder(
         })
         .unwrap_or_default();
 
-    let dir_pairs = pair_names(&a_children, &b_children, |d| &d.name, |d| &d.name);
+    let allow_fold = allow_case_fold_for_mount(&to_snapshot.mount_point_at_scan);
+    let dir_pairs = pair_names(
+        &a_children,
+        &b_children,
+        allow_fold,
+        |d| &d.name,
+        |d| &d.name,
+    );
 
     for &(li, ri) in &dir_pairs.matched {
         let ca = a_children[li];
         let cb = b_children[ri];
-        let child_rel = join_rel_path(&current_rel, &cb.name);
+        let child_rel = join_rel_path_for_sep(&current_rel, &cb.name, sep);
         let ca_ok = ca.is_traversable();
         let cb_ok = cb.is_traversable();
 
@@ -1208,7 +1259,7 @@ pub fn inspect_snapshot_diff_folder(
 
     for &ri in &dir_pairs.only_right {
         let cb = b_children[ri];
-        let child_rel = join_rel_path(&current_rel, &cb.name);
+        let child_rel = join_rel_path_for_sep(&current_rel, &cb.name, sep);
         let ambig = folder_ambiguous
             || !cb.is_traversable()
             || a_dir
@@ -1262,7 +1313,7 @@ pub fn inspect_snapshot_diff_folder(
 
     for &li in &dir_pairs.only_left {
         let ca = a_children[li];
-        let child_rel = join_rel_path(&current_rel, &ca.name);
+        let child_rel = join_rel_path_for_sep(&current_rel, &ca.name, sep);
         let ambig = folder_ambiguous
             || !ca.is_traversable()
             || b_dir
@@ -1325,7 +1376,7 @@ pub fn inspect_snapshot_diff_folder(
         .map(|d| d.direct_files.as_slice())
         .unwrap_or(empty_files);
 
-    let file_pairs = pair_names(a_files, b_files, |f| &f.name, |f| &f.name);
+    let file_pairs = pair_names(a_files, b_files, allow_fold, |f| &f.name, |f| &f.name);
 
     for &(li, ri) in &file_pairs.matched {
         let fa = &a_files[li];
@@ -1816,6 +1867,9 @@ mod tests {
             unavailable_reason: None,
             status_message: None,
             observed_at: "2026-12-05T10:00:00.000Z".into(),
+            container_id: None,
+            capacity_note: None,
+            is_case_sensitive: None,
         };
         db.with_conn(|conn| volumes_repo::upsert_volumes(conn, &[vol_e]))
             .expect("seed E:");
@@ -2208,6 +2262,9 @@ mod tests {
             unavailable_reason: None,
             status_message: None,
             observed_at: "2026-12-05T10:00:00.000Z".into(),
+            container_id: None,
+            capacity_note: None,
+            is_case_sensitive: None,
         };
         db.with_conn(|conn| volumes_repo::upsert_volumes(conn, &[vol_d]))
             .expect("seed D:");
@@ -2334,6 +2391,159 @@ mod tests {
         assert_eq!(
             overview.coverage_changed_folders[0].confidence,
             DiffConfidence::UncertainCoverageChanged
+        );
+    }
+
+    #[test]
+    fn posix_case_sensitive_apfs_and_linux_siblings_do_not_collapse_across_snapshot_diffs() {
+        struct PosixCaseSensitiveReader {
+            phase: u8,
+        }
+        impl FsEntryReader for PosixCaseSensitiveReader {
+            fn query_cluster_bytes(&self, _mount_root: &Path) -> u64 {
+                4_096
+            }
+            fn verify_volume_mounted(&self, _mount_root: &Path, _expected_volume_id: &str) -> bool {
+                true
+            }
+            fn read_directory(
+                &self,
+                dir_path: &Path,
+                on_entry: &mut dyn FnMut(RawDirEntry) -> bool,
+            ) -> Result<(), DirReadError> {
+                let text = dir_path.to_string_lossy();
+                if text == "/Volumes/CaseAPFS" || text == "/Volumes/CaseAPFS/" {
+                    let upper_bytes = if self.phase == 1 { 4_096 } else { 20_480 };
+                    let _ = on_entry(RawDirEntry {
+                        name: OsString::from("Report.tar"),
+                        kind: ScannedNodeKind::RegularFile {
+                            logical_bytes: upper_bytes,
+                            sizing: FileSizingStrategy::ClusterAligned,
+                        },
+                    });
+                    let _ = on_entry(RawDirEntry {
+                        name: OsString::from("report.tar"),
+                        kind: ScannedNodeKind::RegularFile {
+                            logical_bytes: 8_192,
+                            sizing: FileSizingStrategy::ClusterAligned,
+                        },
+                    });
+                }
+                Ok(())
+            }
+            fn query_allocated_bytes(&self, _file_path: &Path) -> Result<u64, FileAllocError> {
+                Ok(0)
+            }
+        }
+
+        let out_1 = execute_volume_scan(
+            ScanJobConfig {
+                scan_id: "posix-snap-1".into(),
+                volume_id: "macos-uuid:case-apfs".into(),
+                mount_point: PathBuf::from("/Volumes/CaseAPFS"),
+                is_removable: false,
+                worker_threads_override: Some(1),
+            },
+            Arc::new(PosixCaseSensitiveReader { phase: 1 }),
+            Arc::new(AtomicBool::new(false)),
+            || compute_volume_wide_capacity(1_000_000, 900_000, 900_000, Some(1_000_000)),
+            |_ev| {},
+        );
+        let tree_1 = out_1.tree_index.expect("tree 1");
+
+        let out_2 = execute_volume_scan(
+            ScanJobConfig {
+                scan_id: "posix-snap-2".into(),
+                volume_id: "macos-uuid:case-apfs".into(),
+                mount_point: PathBuf::from("/Volumes/CaseAPFS"),
+                is_removable: false,
+                worker_threads_override: Some(1),
+            },
+            Arc::new(PosixCaseSensitiveReader { phase: 2 }),
+            Arc::new(AtomicBool::new(false)),
+            || compute_volume_wide_capacity(1_000_000, 883_616, 883_616, Some(1_000_000)),
+            |_ev| {},
+        );
+        let tree_2 = out_2.tree_index.expect("tree 2");
+
+        let snap_1 = SnapshotSummary {
+            snapshot_id: "s-cs-1".into(),
+            volume_id: "macos-uuid:case-apfs".into(),
+            scan_id: "posix-snap-1".into(),
+            mount_point_at_scan: "/Volumes/CaseAPFS".into(),
+            captured_at: "2026-12-15T10:00:00Z".into(),
+            saved_at: "2026-12-15T10:00:01Z".into(),
+            label: Some("Before".into()),
+            capture_mode: SnapshotCaptureMode::ManualBaseline,
+            is_baseline: true,
+            outcome: ScanOutcome::Completed,
+            files_count: 2,
+            folders_count: 0,
+            scanned_logical_bytes: 12_288,
+            scanned_allocated_bytes: 12_288,
+            volume_total_bytes_at_scan: Some(1_000_000),
+            volume_used_bytes_at_scan: Some(100_000),
+            volume_free_bytes_at_scan: Some(900_000),
+            caller_available_free_bytes_at_scan: Some(900_000),
+            skipped_total_count: 0,
+            skipped_access_denied_count: 0,
+            skipped_reparse_count: 0,
+            skipped_io_error_count: 0,
+            vanished_during_scan_count: 0,
+            blob_bytes: 256,
+            uncompressed_bytes: 512,
+        };
+        let snap_2 = SnapshotSummary {
+            snapshot_id: "s-cs-2".into(),
+            scan_id: "posix-snap-2".into(),
+            captured_at: "2026-12-15T11:00:00Z".into(),
+            saved_at: "2026-12-15T11:00:01Z".into(),
+            label: Some("After".into()),
+            capture_mode: SnapshotCaptureMode::ManualSnapshot,
+            is_baseline: false,
+            scanned_logical_bytes: 28_672,
+            scanned_allocated_bytes: 28_672,
+            volume_used_bytes_at_scan: Some(116_384),
+            volume_free_bytes_at_scan: Some(883_616),
+            caller_available_free_bytes_at_scan: Some(883_616),
+            ..snap_1.clone()
+        };
+
+        let overview = compare_snapshot_trees(snap_1.clone(), &tree_1, snap_2.clone(), &tree_2)
+            .expect("compare posix trees");
+        assert_eq!(overview.scanned_allocated_delta_bytes, 16_384);
+
+        let root_view = inspect_snapshot_diff_folder(
+            &snap_1,
+            &tree_1,
+            &snap_2,
+            &tree_2,
+            &DetectiveFolderInspectorRequest {
+                volume_id: "macos-uuid:case-apfs".into(),
+                from_snapshot_id: snap_1.snapshot_id.clone(),
+                to_snapshot_id: snap_2.snapshot_id.clone(),
+                relative_path: String::new(),
+                sort_field: DetectiveDiffSortField::GrowthDesc,
+                offset: 0,
+                limit: 50,
+            },
+        )
+        .expect("inspect root");
+        let rows = sub_grow_grow_names(&root_view);
+        assert!(
+            rows.contains(&(
+                "Report.tar",
+                DiffChangeKind::Grew,
+                DiffConfidence::Verified,
+                16_384
+            )),
+            "uppercase Report.tar must report exact +16384 B growth"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|(n, _, _, d)| *n == "report.tar" && *d != 0),
+            "lowercase report.tar must remain untouched without collapsing into Report.tar"
         );
     }
 

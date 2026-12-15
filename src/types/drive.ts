@@ -49,6 +49,9 @@ export interface VolumeInfo {
   readonly unavailableReason: UnavailableReason | null;
   readonly statusMessage: string | null;
   readonly observedAt: string;
+  readonly containerId?: string | null | undefined;
+  readonly capacityNote?: string | null | undefined;
+  readonly isCaseSensitive?: boolean | null | undefined;
 }
 
 export type HistoryRange = "24h" | "7d" | "30d" | "all";

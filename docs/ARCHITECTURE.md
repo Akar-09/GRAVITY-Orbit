@@ -2,28 +2,29 @@
 
 ## 1. High-Level System Overview
 
-GRAVITY is a local-first Windows 10 and Windows 11 desktop application built on **Tauri v2**, separating UI presentation and state orchestration (React 19 + strict TypeScript + Zustand + ECharts inside Edge WebView2) from native OS volume discovery, SQLite persistence, and background storage tasks (Rust + `tokio` + `windows-sys` + `rusqlite`).
+GRAVITY is a local-first cross-platform desktop application for **Windows 10/11 (`x64`)**, **Linux (`amd64` `.deb` / `x86_64` `.rpm`)**, and **macOS (`arm64` & `x86_64` `.dmg`)** built on **Tauri v2**, separating UI presentation and state orchestration (React 19 + strict TypeScript + Zustand + ECharts inside WebView2 / WebKitGTK 4.1 / WKWebView) from native OS volume discovery, SQLite persistence, and background storage tasks (Rust + `tokio` + `rusqlite` + target-gated Win32 / POSIX platform providers).
 
 ```
-+-------------------------------------------------------------------+
-| Frontend (WebView2 — React 19 + Strict TypeScript + Tailwind v4)  |
-|  pages/  ->  components/ (layout, charts, ui)                     |
-|  features/ (Zustand stores: drives, settings, navigation)         |
-|  services/ (Typed Tauri IPC client, byte/time formatters)         |
-+---------------------------------+---------------------------------+
-                                  | Typed JSON IPC (invoke / AppError)
-+---------------------------------v---------------------------------+
-| Rust Core (Tauri v2 — Async Commands + Non-Blocking Workers)      |
-|  commands/   -> Async IPC entrypoints (tokio::task::spawn_blocking)|
-|  cleanup/    -> Read-only preview, TOCTOU guard & Quarantine vault |
-|  detective/  -> Deterministic snapshot diff & evidentiary engine   |
-|  summary/    -> Offline storage Q&A & sanitized AI redaction gate  |
-|  monitor/    -> Opt-in scheduled capacity sampling & drop alerts   |
-|  domain/     -> Shared models, capacity/runway math, errors        |
-|  platform/   -> Win32 drives, FS, DPAPI/WinHTTP, tray & instance   |
-|  db/         -> SQLite WAL connection, migrations, repositories   |
-|  logging.rs  -> Bounded 2 x 1 MiB rolling local log writer        |
-+-------------------------------------------------------------------+
++-----------------------------------------------------------------------+
+| Frontend (WebView2 / WebKitGTK 4.1 / WKWebView — React 19 + TS)       |
+|  pages/  ->  components/ (Orbit chrome, ECharts treemap & history)    |
+|  features/ (Zustand stores: drives, scanner, explorer, cleanup, etc.) |
+|  services/ (Typed Tauri IPC client, OS profile & path normalizers)    |
++-----------------------------------+-----------------------------------+
+                                    | Typed JSON IPC (invoke / AppError)
++-----------------------------------v-----------------------------------+
+| Shared Rust Core (Tauri v2 — Async Commands + #![forbid(unsafe_code)])|
+|  commands/   -> Async IPC entrypoints (tokio::task::spawn_blocking)   |
+|  cleanup/    -> Authoritative safety_policy, temp rules & coordinator |
+|  scanner/    -> Multi-threaded non-following walk & GRVTRZ tree index |
+|  detective/  -> Deterministic snapshot diff & evidentiary engine      |
+|  summary/    -> Offline storage Q&A & sanitized AI redaction gate     |
+|  monitor/    -> Opt-in scheduled capacity sampling & drop alerts      |
+|  domain/     -> Shared models, PlatformCapabilities, path/byte math   |
+|  platform/   -> cfg(windows) Win32 | cfg(linux) | cfg(macos) | unix   |
+|  db/         -> SQLite WAL connection, migrations (v1..v10), repos    |
+|  logging.rs  -> Bounded 2 x 1 MiB rolling local log writer           |
++-----------------------------------------------------------------------+
 ```
 
 ## 2. Native Windows Drive Discovery
@@ -89,7 +90,7 @@ Rather than invoking PowerShell or WMI/CIM (`Win32_LogicalDisk` / `MSFT_Volume`)
 ## 9. Local SQLite Storage & Privacy
 
 - **Database Path**: `<app_local_data_dir>/gravity.db` (`%LOCALAPPDATA%\com.gravity.storagedetective\gravity.db`), configured with `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, and `PRAGMA auto_vacuum = INCREMENTAL` on newly created databases.
-- **Versioned Migrations**: Tracked in `schema_migrations` (`LATEST_SCHEMA_VERSION = 9`) and executed atomically inside transactions on startup:
+- **Versioned Migrations**: Tracked in `schema_migrations` (`LATEST_SCHEMA_VERSION = 10`) and executed atomically inside transactions on startup:
   - `0001_initial_foundation`: `settings`, `volumes`, `volume_observations`.
   - `0002_scan_summaries`: `scan_summaries` storing `outcome` (`completed`, `partial`, `cancelled`, `failed`), file/folder counts, `scanned_logical_bytes`, `scanned_allocated_bytes` (estimated on-disk size), `volume_used_bytes_at_scan` (Windows used space at scan time), skip/vanished counters, bounded `top_entries_json`, and bounded `skipped_samples_json`, deriving neutral `EstimateVsWindowsComparison` (`higher_than_windows`, `lower_than_windows`, `equal_to_windows`, `windows_unavailable`) on both live and saved results.
   - `0003_scan_trees`: initial latest-tree table per `volume_id`.
@@ -99,6 +100,7 @@ Rather than invoking PowerShell or WMI/CIM (`Win32_LogicalDisk` / `MSFT_Volume`)
   - `0007_safe_cleanup_quarantine`: creates `cleanup_scope_roots`, `cleanup_batches`, and `cleanup_quarantine_items` (bounded at `MAX_TERMINAL_QUARANTINE_HISTORY_ROWS = 500` for terminal history while preserving `100%` of active quarantined items).
   - `0008_quarantine_recovery_safety`: adds `'needs_recovery'` to `cleanup_quarantine_items.state` so any existing or partially interrupted Quarantine Vault payloads remain preserved, unpruned, and visible for recovery.
   - `0009_optional_ai_audit_log`: creates bounded `ai_request_audit_log` (`MAX_AI_AUDIT_LOG_ROWS = 50`, storing only timestamp, mode/format, endpoint origin, model name, intent, byte count, and outcome—zero paths, prompts, or secrets).
+  - `0010_cross_platform_scope_keys`: adds `normalized_key` (unique OS-aware canonical scope key) to `cleanup_scope_roots` so case-sensitive Linux scope paths (`/tmp/Work` vs `/tmp/work`) never collide under `NOCASE`.
 - **Parameterized SQL**: All queries bind values via `rusqlite::params![]`.
 - **Capabilities & Privacy**: Narrow Tauri capabilities (`src-tauri/capabilities/default.json`), strict WebView2 CSP (`connect-src ipc: http://ipc.localhost`), telemetry disabled (`false`), and `0` outbound network calls unless the user explicitly enables Optional AI Mode and approves an individual sanitized measurement packet.
 
@@ -107,3 +109,14 @@ Rather than invoking PowerShell or WMI/CIM (`Win32_LogicalDisk` / `MSFT_Volume`)
 - **Per-User NSIS Installer (`src-tauri/tauri.conf.json`, `src-tauri/windows/hooks.nsh`)**: Packages GRAVITY `v1.0.0` as a non-elevated `currentUser` LZMA-compressed NSIS installer (`%LOCALAPPDATA%\GRAVITY`, Start Menu shortcut `%APPDATA%\Microsoft\Windows\Start Menu\Programs\GRAVITY.lnk`, Desktop shortcut `%USERPROFILE%\Desktop\GRAVITY.lnk`, `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\GRAVITY`) while leaving `%LOCALAPPDATA%\com.gravity.storagedetective` untouched across upgrades.
 - **Graceful Tray Shutdown & WAL Truncate Checkpoint (`platform/windows_instance.rs`, `db/connection.rs`, `lib.rs`)**: `NSIS_HOOK_PREINSTALL` and `NSIS_HOOK_PREUNINSTALL` send `WM_GRAVITY_SHUTDOWN_FOR_INSTALLER` (`WM_APP + 43 = 32811`) to `GravitySingleInstanceIPCWindow` (paired with external `WM_CLOSE`, `WM_ENDSESSION`, and `--shutdown-existing` CLI support). Centralized `perform_graceful_exit` cancels active scans/cleanup, stops `MonitorCoordinator` (`NIM_DELETE`), executes `PRAGMA wal_checkpoint(TRUNCATE);` on `gravity.db`, releases `SingleInstanceMutex` on its owning thread, and exits `0` cleanly before files are replaced.
 - **Scanner, Frontend Bundle & Binary Footprint Optimizations (`scanner/worker.rs`, `scanner/tree_index.rs`, `vite.config.ts`, `src/App.tsx`, `Cargo.toml`)**: Eliminates per-file `PathBuf` allocations on cluster-aligned files, checks the `> 200`-file top-entries min-heap floor on borrowed `Cow<'_, str>` names before allocating `String`s, throttles `current_path` updates to the `150 ms` progress gate (`+15.7%` `150k`-file scan throughput), splits frontend chunks (`zrender`, `echarts`, `vendor`, `secondary-pages`, cutting initial `index` JS by `84.0%`), defers Cleanup Quarantine disk enumeration until the Cleanup tab opens, and strips release symbols (`-36.7%` `gravity.exe` size).
+
+## 11. Cross-Platform Linux & macOS Architecture (`v1.3.0`)
+
+- **Linux Volume & Filesystem Providers (`platform/linux_drives.rs`, `platform/unix_fs.rs`)**:
+  - Parses `/proc/self/mountinfo` directly (handling `\040` octal escapes), excluding pseudo/virtual/network/snap-loop/EFI mounts, deduplicating bind mounts and Btrfs subvolumes on the same underlying block device (annotating `btrfs-pool:<source>` shared-capacity notes), resolving stable storage identities via `/dev/disk/by-uuid` and `/dev/disk/by-partuuid` (with `mount:<path>` fallback), and querying `statvfs` with checked `u64` math (`f_blocks * frsize`, `f_bfree * frsize` volume-wide free space, and `f_bavail * frsize` caller-available space).
+  - Enumerates directories via `open(O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)` + `readdir` + `fstatat(..., AT_SYMLINK_NOFOLLOW)`, reporting physical allocated bytes (`st_blocks * 512`), skipping symlinks, FIFOs/sockets/device nodes, `/proc`/`/sys`/`/dev`/`/run`, and cross-device nested mounts (`st_dev != root_dev`).
+- **macOS APFS-Aware Volume & Filesystem Providers (`platform/macos_drives.rs`, `platform/unix_fs.rs`)**:
+  - Enumerates local `MNT_LOCAL` mounts via `getfsstat`, queries `getattrlist(ATTR_VOL_NAME | ATTR_VOL_UUID)` for stable volume UUIDs (`macos-uuid:<uuid>`), skips `/System/Volumes/{VM,Preboot,Update,xarts,iSCPreboot,Hardware}`, `/dev`, and `MNT_DONTBROWSE` helper mounts, and unifies APFS `/` (sealed System snapshot) with `/System/Volumes/Data` into a single user-facing `/` volume using Data's writable `f_bavail` and `apfs-container:diskX` shared-container metadata so shared APFS capacity is never double-counted.
+  - Allows the `{ st_dev("/"), st_dev("/System/Volumes/Data") }` firmlink device pair during root `/` scans while skipping `/System/Volumes` and `/Volumes` to avoid traversing duplicate Data views or external disks, and detects `SF_DATALESS` (`0x40000000`) iCloud/FileProvider placeholders as `0` physical on-disk bytes without opening or hydrating file data.
+- **Native Unix Integration & Fail-Closed Destructive Gate (`platform/unix_*.rs`, `domain/platform.rs`)**:
+  - Single-instance lock via `0700` runtime dir + `flock(LOCK_EX | LOCK_NB)` + `0600` Unix domain socket (`ACTIVATE` / `SHUTDOWN`); system tray via Tauri v2 `TrayIconBuilder` (`UnixTauriTrayHost`) with accessible fallback; native file reveal via `/usr/bin/open -R` (Finder) and D-Bus `org.freedesktop.FileManager1.ShowItems` / `xdg-open` (Linux); secure optional AI key storage via macOS `Security.framework` Keychain FFI and Linux `secret-tool` stdin (`libsecret`, failing closed when unavailable); and `PlatformCapabilities::for_host` keeping destructive file deletion and Quarantine moves fail-closed read-only on Linux and macOS until handle-equivalent concurrent-replacement guarantees are natively verified.

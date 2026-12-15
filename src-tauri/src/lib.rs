@@ -21,13 +21,26 @@ use crate::db::Database;
 use crate::domain::monitoring::OpenVolumeEventPayload;
 use crate::logging::BoundedLogger;
 use crate::monitor::{build_status_and_tray_state, MonitorCoordinator, WindowCloseAction};
+#[cfg(target_os = "linux")]
+use crate::platform::LinuxDriveProvider;
+#[cfg(target_os = "macos")]
+use crate::platform::MacosDriveProvider;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::platform::UnixSecretStore;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+use crate::platform::UnsupportedSecretStore;
 #[cfg(windows)]
 use crate::platform::{
     report_fatal_single_instance_failure, InstanceInitOutcome, WindowsCleanupFs,
     WindowsDpapiSecretStore, WindowsDriveProvider, WindowsFsEntryReader, WindowsSingleInstance,
     WindowsTrayHost, WindowsWinHttpAiClient, DEFAULT_INSTANCE_KEY,
 };
-#[cfg(not(windows))]
+#[cfg(unix)]
+use crate::platform::{
+    InstanceInitOutcome, UnixAiHttpClient, UnixCleanupFs, UnixFsEntryReader, UnixSingleInstance,
+    UnixTauriTrayHost, DEFAULT_UNIX_INSTANCE_KEY,
+};
+#[cfg(not(any(windows, unix)))]
 use crate::platform::{
     NoopSingleInstanceHandle, UnsupportedAiProviderClient, UnsupportedSecretStore,
 };
@@ -89,7 +102,7 @@ pub(crate) fn perform_graceful_exit(
     app_handle.exit(0);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn resolve_instance_key() -> String {
     if let Ok(raw) = std::env::var("GRAVITY_INSTANCE_KEY") {
         let trimmed = raw.trim();
@@ -102,7 +115,14 @@ fn resolve_instance_key() -> String {
             return trimmed.to_string();
         }
     }
-    DEFAULT_INSTANCE_KEY.to_string()
+    #[cfg(windows)]
+    {
+        DEFAULT_INSTANCE_KEY.to_string()
+    }
+    #[cfg(unix)]
+    {
+        DEFAULT_UNIX_INSTANCE_KEY.to_string()
+    }
 }
 
 fn resolve_local_data_dir(app: &tauri::App) -> std::io::Result<PathBuf> {
@@ -126,25 +146,25 @@ fn resolve_local_data_dir(app: &tauri::App) -> std::io::Result<PathBuf> {
         .map_err(|e| std::io::Error::other(format!("Failed resolving app_local_data_dir: {e}")))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 struct UnsupportedDriveProvider;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl crate::platform::DriveProvider for UnsupportedDriveProvider {
     fn list_volumes(
         &self,
     ) -> crate::domain::error::AppResult<Vec<crate::domain::drive::VolumeInfo>> {
         Err(crate::domain::error::AppError::drive_query(
-            "GRAVITY targets Windows 10 and Windows 11 local volumes.",
+            "GRAVITY supports Windows, Linux, and macOS local volumes.",
             None,
         ))
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 struct UnsupportedFsEntryReader;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl crate::platform::FsEntryReader for UnsupportedFsEntryReader {
     fn query_cluster_bytes(&self, _mount_root: &std::path::Path) -> u64 {
         4096
@@ -178,10 +198,10 @@ impl crate::platform::FsEntryReader for UnsupportedFsEntryReader {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 struct UnsupportedCleanupFs;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl crate::platform::CleanupFsOps for UnsupportedCleanupFs {
     fn resolve_volume_for_path(
         &self,
@@ -197,6 +217,16 @@ impl crate::platform::CleanupFsOps for UnsupportedCleanupFs {
         _path: &std::path::Path,
         _stop_at_mount: &std::path::Path,
     ) -> Result<(), crate::platform::CleanupFsError> {
+        Err(crate::platform::CleanupFsError::Io(
+            "Unsupported platform".into(),
+        ))
+    }
+
+    fn resolve_canonical_path_within_mount(
+        &self,
+        _path: &std::path::Path,
+        _mount_root: &std::path::Path,
+    ) -> Result<crate::platform::ResolvedCanonicalPaths, crate::platform::CleanupFsError> {
         Err(crate::platform::CleanupFsError::Io(
             "Unsupported platform".into(),
         ))
@@ -254,11 +284,12 @@ impl crate::platform::CleanupFsOps for UnsupportedCleanupFs {
         ))
     }
 
-    fn atomic_move_same_volume(
+    fn move_verified_entry_same_volume(
         &self,
         _src: &std::path::Path,
         _dst: &std::path::Path,
-    ) -> Result<(), crate::platform::CleanupFsError> {
+        _expected: &crate::platform::VerifiedMoveTarget,
+    ) -> Result<crate::platform::VerifiedMoveOutcome, crate::platform::CleanupFsError> {
         Err(crate::platform::CleanupFsError::Io(
             "Unsupported platform".into(),
         ))
@@ -274,8 +305,6 @@ impl crate::platform::CleanupFsOps for UnsupportedCleanupFs {
         ))
     }
 
-    fn cleanup_empty_quarantine_slot(&self, _path: &std::path::Path) {}
-
     fn pick_folder_dialog(&self, _title: &str) -> Option<std::path::PathBuf> {
         None
     }
@@ -283,7 +312,7 @@ impl crate::platform::CleanupFsOps for UnsupportedCleanupFs {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     let instance_key = resolve_instance_key();
 
     #[cfg(windows)]
@@ -303,24 +332,50 @@ pub fn run() {
         }
     }
 
+    #[cfg(unix)]
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--shutdown-existing")
+    {
+        match UnixSingleInstance::signal_existing_instance_shutdown(
+            &instance_key,
+            std::time::Duration::from_secs(6),
+        ) {
+            Ok(_) => return,
+            Err(err) => {
+                eprintln!("GRAVITY failed to stop existing instance: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     #[cfg(windows)]
     let instance_guard: Arc<dyn SingleInstanceHandle> =
         match WindowsSingleInstance::acquire_or_activate(&instance_key) {
             Ok(InstanceInitOutcome::SecondaryActivated) => {
-                // An existing GRAVITY instance is already running and has been signaled to restore
-                // and focus its window. Exit before initializing SQLite, monitoring, tray, or UI.
                 return;
             }
             Ok(InstanceInitOutcome::Primary(guard)) => guard,
             Err(err) => {
-                // Fail closed: never start SQLite, background monitoring, or Phase 06 Quarantine
-                // file-move operations without verified single-instance exclusivity.
                 report_fatal_single_instance_failure(&err);
                 std::process::exit(1);
             }
         };
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    let instance_guard: Arc<dyn SingleInstanceHandle> =
+        match UnixSingleInstance::acquire_or_activate(&instance_key) {
+            Ok(InstanceInitOutcome::SecondaryActivated) => {
+                return;
+            }
+            Ok(InstanceInitOutcome::Primary(guard)) => guard,
+            Err(err) => {
+                eprintln!("GRAVITY fatal single-instance lock error: {err}");
+                std::process::exit(1);
+            }
+        };
+
+    #[cfg(not(any(windows, unix)))]
     let instance_guard: Arc<dyn SingleInstanceHandle> = Arc::new(NoopSingleInstanceHandle);
 
     let guard_for_setup = Arc::clone(&instance_guard);
@@ -334,8 +389,9 @@ pub fn run() {
             logger.info(
                 "startup",
                 &format!(
-                    "Initializing GRAVITY Phase 08 backend (v{}, data_dir={}).",
+                    "Initializing GRAVITY v1.3.0 backend (v{}, os={}, data_dir={}).",
                     env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
                     local_data_dir.display()
                 ),
             );
@@ -349,21 +405,33 @@ pub fn run() {
             #[cfg(windows)]
             let drive_provider: Arc<dyn crate::platform::DriveProvider> =
                 Arc::new(WindowsDriveProvider::new());
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            let drive_provider: Arc<dyn crate::platform::DriveProvider> =
+                Arc::new(LinuxDriveProvider::new());
+            #[cfg(target_os = "macos")]
+            let drive_provider: Arc<dyn crate::platform::DriveProvider> =
+                Arc::new(MacosDriveProvider::new());
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             let drive_provider: Arc<dyn crate::platform::DriveProvider> =
                 Arc::new(UnsupportedDriveProvider);
 
             #[cfg(windows)]
             let fs_reader: Arc<dyn crate::platform::FsEntryReader> =
                 Arc::new(WindowsFsEntryReader::new());
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            let fs_reader: Arc<dyn crate::platform::FsEntryReader> =
+                Arc::new(UnixFsEntryReader::new(Arc::clone(&drive_provider)));
+            #[cfg(not(any(windows, unix)))]
             let fs_reader: Arc<dyn crate::platform::FsEntryReader> =
                 Arc::new(UnsupportedFsEntryReader);
 
             #[cfg(windows)]
             let cleanup_fs: Arc<dyn crate::platform::CleanupFsOps> =
                 Arc::new(WindowsCleanupFs::new());
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            let cleanup_fs: Arc<dyn crate::platform::CleanupFsOps> =
+                Arc::new(UnixCleanupFs::new(Arc::clone(&drive_provider)));
+            #[cfg(not(any(windows, unix)))]
             let cleanup_fs: Arc<dyn crate::platform::CleanupFsOps> =
                 Arc::new(UnsupportedCleanupFs);
 
@@ -387,14 +455,20 @@ pub fn run() {
             #[cfg(windows)]
             let secret_store: Arc<dyn crate::platform::SecretStore> =
                 Arc::new(WindowsDpapiSecretStore::new(local_data_dir));
-            #[cfg(not(windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let secret_store: Arc<dyn crate::platform::SecretStore> =
+                Arc::new(UnixSecretStore::new());
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             let secret_store: Arc<dyn crate::platform::SecretStore> =
                 Arc::new(UnsupportedSecretStore);
 
             #[cfg(windows)]
             let ai_client: Arc<dyn crate::platform::AiProviderClient> =
                 Arc::new(WindowsWinHttpAiClient::new());
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            let ai_client: Arc<dyn crate::platform::AiProviderClient> =
+                Arc::new(UnixAiHttpClient::new());
+            #[cfg(not(any(windows, unix)))]
             let ai_client: Arc<dyn crate::platform::AiProviderClient> =
                 Arc::new(UnsupportedAiProviderClient);
 
@@ -458,7 +532,7 @@ pub fn run() {
                     });
             }));
 
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             {
                 let initial_tray =
                     build_status_and_tray_state(&db, drive_provider.as_ref(), None, false)
@@ -474,10 +548,7 @@ pub fn run() {
 
                 let handle_for_tray = app.handle().clone();
                 let monitor_for_tray = Arc::clone(&monitor);
-
-                let tray_host = WindowsTrayHost::spawn(
-                    initial_tray,
-                    Arc::clone(&logger),
+                let tray_action_cb: Arc<dyn Fn(TrayAction) + Send + Sync> =
                     Arc::new(move |action| match action {
                         TrayAction::OpenMainWindow => {
                             restore_and_focus_main_window(&handle_for_tray);
@@ -529,12 +600,20 @@ pub fn run() {
                                 }
                             });
                         }
-                    }),
+                    });
+
+                #[cfg(windows)]
+                let tray_host: Arc<dyn TrayBridge> =
+                    WindowsTrayHost::spawn(initial_tray, Arc::clone(&logger), tray_action_cb);
+                #[cfg(unix)]
+                let tray_host: Arc<dyn TrayBridge> = UnixTauriTrayHost::spawn(
+                    app.handle().clone(),
+                    initial_tray,
+                    Arc::clone(&logger),
+                    tray_action_cb,
                 );
 
                 if !tray_host.is_tray_available() {
-                    // Ensure the main window stays visible and accessible when tray icon
-                    // registration fails.
                     restore_and_focus_main_window(app.handle());
                 }
 
@@ -543,6 +622,7 @@ pub fn run() {
 
             monitor.start_background_loop();
 
+            let startup_logger = Arc::clone(&logger);
             app.manage(AppState::new(
                 db,
                 drive_provider,
@@ -553,6 +633,10 @@ pub fn run() {
                 Arc::clone(&guard_for_setup),
                 logger,
             ));
+            startup_logger.info(
+                "startup.ready",
+                "GRAVITY backend initialization complete; window ready.",
+            );
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -644,11 +728,18 @@ pub fn run() {
             commands::cleanup::preview_cleanup_candidates,
             commands::cleanup::scan_drive_cleanup_candidates,
             commands::cleanup::cancel_cleanup_operation,
+            commands::cleanup::prepare_cleanup_confirmation,
+            commands::cleanup::revoke_cleanup_confirmations,
             commands::cleanup::execute_cleanup_move,
             commands::cleanup::execute_cleanup_delete,
             commands::cleanup::restore_quarantine_item,
+            commands::cleanup::inspect_files_safety,
             commands::cleanup::inspect_manual_delete_targets,
             commands::cleanup::execute_manual_delete,
+            commands::cleanup::revoke_manual_delete_sessions,
+            commands::cleanup::revoke_cleanup_preview_session,
+            commands::cleanup::add_verified_personal_root,
+            commands::cleanup::remove_verified_personal_root,
             commands::summary::generate_storage_summary,
             commands::summary::preview_ai_summary_payload,
             commands::summary::send_approved_ai_summary,
@@ -660,8 +751,21 @@ pub fn run() {
             commands::settings::reset_settings,
             commands::system::get_app_info,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running GRAVITY desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building GRAVITY desktop application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    let _ = state.cleanup.cancel_active_operation();
+                    if let Some(active) = state.scanner.active_snapshot() {
+                        let _ = state.scanner.cancel_scan(&active.scan_id);
+                    }
+                    state.monitor.shutdown();
+                    let _ = state.db.checkpoint_wal_truncate();
+                    state.instance_guard.shutdown();
+                }
+            }
+        });
 
     instance_guard.shutdown();
 }

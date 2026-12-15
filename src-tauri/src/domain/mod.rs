@@ -5,6 +5,7 @@ pub mod error;
 pub mod explorer;
 pub mod file_category;
 pub mod monitoring;
+pub mod platform;
 pub mod runway;
 pub mod scan;
 pub mod settings;

@@ -32,6 +32,14 @@ const SCHEMA_ALLOWED_WORDS: &[&str] = &[
     "refs",
     "exfat",
     "fat32",
+    "apfs",
+    "hfs+",
+    "ext4",
+    "ext3",
+    "btrfs",
+    "xfs",
+    "zfs",
+    "f2fs",
     "videos",
     "images",
     "audio",
@@ -123,8 +131,28 @@ fn sanitize_file_system_str(fs_opt: Option<&str>) -> String {
         "ReFS".to_string()
     } else if raw.eq_ignore_ascii_case("exfat") {
         "exFAT".to_string()
-    } else if raw.eq_ignore_ascii_case("fat32") || raw.eq_ignore_ascii_case("fat") {
+    } else if raw.eq_ignore_ascii_case("fat32")
+        || raw.eq_ignore_ascii_case("fat")
+        || raw.eq_ignore_ascii_case("vfat")
+        || raw.eq_ignore_ascii_case("msdos")
+    {
         "FAT32".to_string()
+    } else if raw.eq_ignore_ascii_case("apfs") {
+        "APFS".to_string()
+    } else if raw.eq_ignore_ascii_case("hfs") || raw.eq_ignore_ascii_case("hfs+") {
+        "HFS+".to_string()
+    } else if raw.eq_ignore_ascii_case("ext4") {
+        "ext4".to_string()
+    } else if raw.eq_ignore_ascii_case("ext3") {
+        "ext3".to_string()
+    } else if raw.eq_ignore_ascii_case("btrfs") {
+        "btrfs".to_string()
+    } else if raw.eq_ignore_ascii_case("xfs") {
+        "XFS".to_string()
+    } else if raw.eq_ignore_ascii_case("zfs") {
+        "ZFS".to_string()
+    } else if raw.eq_ignore_ascii_case("f2fs") {
+        "F2FS".to_string()
     } else {
         "other".to_string()
     }
@@ -414,8 +442,10 @@ pub fn collect_forbidden_local_strings(ev: &AssembledVolumeEvidence) -> Vec<Stri
     if let Some(ref lbl) = ev.volume.label {
         push_forbidden_candidate(&mut out, lbl);
     }
-    if let Ok(username) = std::env::var("USERNAME") {
-        push_forbidden_candidate(&mut out, &username);
+    for env_var in ["USERNAME", "USER", "LOGNAME"] {
+        if let Ok(username) = std::env::var(env_var) {
+            push_forbidden_candidate(&mut out, &username);
+        }
     }
 
     if let Some(ref comp) = ev.comparison {

@@ -941,6 +941,9 @@ mod tests {
             unavailable_reason: None,
             status_message: None,
             observed_at: "2026-12-05T19:00:00.000Z".into(),
+            container_id: None,
+            capacity_note: None,
+            is_case_sensitive: None,
         }
     }
 

@@ -1,6 +1,9 @@
 import { invokeCommand } from "./client";
 import type {
+  BatchSafetyInspectionResponse,
   CleanupBatchReport,
+  CleanupConfirmationOperation,
+  CleanupConfirmationSummary,
   CleanupOverviewSnapshot,
   CleanupPreviewSummary,
   ManualDeleteInspectionSummary,
@@ -40,11 +43,23 @@ export interface CleanupService {
   ): Promise<CleanupPreviewSummary>;
   scanDriveCleanupCandidates(volumeId: string): Promise<CleanupPreviewSummary>;
   cancelCleanupOperation(): Promise<boolean>;
+  prepareCleanupConfirmation(
+    previewId: string,
+    operation: CleanupConfirmationOperation,
+    candidateIds: readonly string[],
+  ): Promise<CleanupConfirmationSummary>;
+  revokeCleanupConfirmations?(params?: {
+    confirmationId?: string | null;
+    previewId?: string | null;
+    volumeId?: string | null;
+  }): Promise<number>;
   executeCleanupMove(
+    confirmationId: string,
     previewId: string,
     candidateIds: readonly string[],
   ): Promise<CleanupBatchReport>;
   executeCleanupDelete(
+    confirmationId: string,
     previewId: string,
     candidateIds: readonly string[],
   ): Promise<PermanentDeleteReport>;
@@ -52,11 +67,31 @@ export interface CleanupService {
     itemId: string,
     resolution: RestoreResolutionStrategy,
   ): Promise<RestoreItemResponse>;
+  inspectFilesSafety?(
+    volumeId: string,
+    paths: readonly string[],
+  ): Promise<BatchSafetyInspectionResponse>;
   inspectManualDeleteTargets(
     volumeId: string,
     paths: readonly string[],
   ): Promise<ManualDeleteInspectionSummary>;
   executeManualDelete(sessionId: string): Promise<PermanentDeleteReport>;
+  revokeManualDeleteSessions?(params?: {
+    sessionId?: string | null;
+    volumeId?: string | null;
+  }): Promise<number>;
+  revokeCleanupPreviewSession?(params?: {
+    previewId?: string | null;
+    volumeId?: string | null;
+  }): Promise<boolean>;
+  addVerifiedPersonalRoot?(
+    rootPath: string,
+    selectedVolumeId?: string | null,
+  ): Promise<CleanupOverviewSnapshot>;
+  removeVerifiedPersonalRoot?(
+    rootId: string,
+    selectedVolumeId?: string | null,
+  ): Promise<CleanupOverviewSnapshot>;
 }
 
 export const tauriCleanupApi: CleanupService = {
@@ -117,14 +152,30 @@ export const tauriCleanupApi: CleanupService = {
   cancelCleanupOperation: () =>
     invokeCommand<boolean>("cancel_cleanup_operation"),
 
-  executeCleanupMove: (previewId, candidateIds) =>
+  prepareCleanupConfirmation: (previewId, operation, candidateIds) =>
+    invokeCommand<CleanupConfirmationSummary>("prepare_cleanup_confirmation", {
+      previewId,
+      operation,
+      candidateIds: [...candidateIds],
+    }),
+
+  revokeCleanupConfirmations: (params) =>
+    invokeCommand<number>("revoke_cleanup_confirmations", {
+      confirmationId: params?.confirmationId ?? null,
+      previewId: params?.previewId ?? null,
+      volumeId: params?.volumeId ?? null,
+    }),
+
+  executeCleanupMove: (confirmationId, previewId, candidateIds) =>
     invokeCommand<CleanupBatchReport>("execute_cleanup_move", {
+      confirmationId,
       previewId,
       candidateIds: [...candidateIds],
     }),
 
-  executeCleanupDelete: (previewId, candidateIds) =>
+  executeCleanupDelete: (confirmationId, previewId, candidateIds) =>
     invokeCommand<PermanentDeleteReport>("execute_cleanup_delete", {
+      confirmationId,
       previewId,
       candidateIds: [...candidateIds],
     }),
@@ -133,6 +184,12 @@ export const tauriCleanupApi: CleanupService = {
     invokeCommand<RestoreItemResponse>("restore_quarantine_item", {
       itemId,
       resolution,
+    }),
+
+  inspectFilesSafety: (volumeId, paths) =>
+    invokeCommand<BatchSafetyInspectionResponse>("inspect_files_safety", {
+      volumeId,
+      paths: [...paths],
     }),
 
   inspectManualDeleteTargets: (volumeId, paths) =>
@@ -147,5 +204,29 @@ export const tauriCleanupApi: CleanupService = {
   executeManualDelete: (sessionId) =>
     invokeCommand<PermanentDeleteReport>("execute_manual_delete", {
       sessionId,
+    }),
+
+  revokeManualDeleteSessions: (params) =>
+    invokeCommand<number>("revoke_manual_delete_sessions", {
+      sessionId: params?.sessionId ?? null,
+      volumeId: params?.volumeId ?? null,
+    }),
+
+  revokeCleanupPreviewSession: (params) =>
+    invokeCommand<boolean>("revoke_cleanup_preview_session", {
+      previewId: params?.previewId ?? null,
+      volumeId: params?.volumeId ?? null,
+    }),
+
+  addVerifiedPersonalRoot: (rootPath, selectedVolumeId) =>
+    invokeCommand<CleanupOverviewSnapshot>("add_verified_personal_root", {
+      rootPath,
+      selectedVolumeId: selectedVolumeId ?? null,
+    }),
+
+  removeVerifiedPersonalRoot: (rootId, selectedVolumeId) =>
+    invokeCommand<CleanupOverviewSnapshot>("remove_verified_personal_root", {
+      rootId,
+      selectedVolumeId: selectedVolumeId ?? null,
     }),
 };

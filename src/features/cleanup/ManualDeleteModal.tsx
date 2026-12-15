@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Gamepad2, ShieldAlert } from "lucide-react";
+import { Info, ShieldAlert } from "lucide-react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { formatBytes } from "../../services/format/bytes";
@@ -9,6 +9,7 @@ import type { UnitSystem } from "../../types/settings";
 export interface ManualDeleteModalProps {
   readonly open: boolean;
   readonly inspection: ManualDeleteInspectionSummary | null;
+  readonly mixedSelectionNotice?: string | null | undefined;
   readonly unitSystem: UnitSystem;
   readonly isDeleting: boolean;
   readonly onCancel: () => void;
@@ -18,6 +19,7 @@ export interface ManualDeleteModalProps {
 export function ManualDeleteModal({
   open,
   inspection,
+  mixedSelectionNotice = null,
   unitSystem,
   isDeleting,
   onCancel,
@@ -47,15 +49,21 @@ export function ManualDeleteModal({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [open, isDeleting, onCancel]);
 
-  if (!open || !inspection || inspection.targets.length === 0) {
+  if (!open || !inspection) {
     return null;
   }
 
-  const removableTargets = inspection.targets.filter((t) => t.canRemove);
-  const gameFilesCount = removableTargets.filter(
-    (t) => t.installedGame !== null,
-  ).length;
-  const count = inspection.removableCount;
+  const eligibleTargets =
+    inspection.eligibleTargets ??
+    inspection.targets.filter((t) => t.canRemove);
+  const excludedTargets =
+    inspection.excludedTargets ??
+    inspection.targets.filter((t) => !t.canRemove);
+  const count = eligibleTargets.length;
+
+  if (count === 0) {
+    return null;
+  }
 
   return (
     <div
@@ -82,44 +90,70 @@ export function ManualDeleteModal({
             <strong className="font-semibold text-[var(--color-text-primary)]">
               {formatBytes(inspection.totalEstimatedBytes, unitSystem)}
             </strong>{" "}
-            estimated · This skips the Recycle Bin and can&rsquo;t be undone.
-            Permanent deletion cannot be undone.
+            estimated &middot; This skips the Recycle Bin and can&rsquo;t be
+            undone. Permanent deletion cannot be undone.
           </p>
         </div>
 
-        {/* Conditional Installed-Game Warning */}
-        {inspection.hasInstalledGameFiles ? (
+        {/* Mixed-selection pruning banner when protected/unknown items were removed */}
+        {excludedTargets.length > 0 || mixedSelectionNotice ? (
           <div
-            role="alert"
-            data-testid="installed-game-warning"
-            className="flex items-start gap-2.5 rounded-[var(--radius-sm)] border border-[var(--color-warning-banner-border)] bg-[var(--color-warning-banner-bg)] px-3.5 py-2.5 text-xs text-[var(--color-text-primary)]"
+            role="status"
+            data-testid="mixed-selection-pruned-banner"
+            className="space-y-1.5 rounded-[var(--radius-sm)] border border-[var(--color-warning-banner-border)] bg-[var(--color-warning-banner-bg)] px-3.5 py-2.5 text-xs text-[var(--color-text-primary)]"
           >
-            <Gamepad2
-              className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-warning)]"
-              aria-hidden="true"
-            />
-            <div className="space-y-0.5">
-              <div className="font-semibold text-[var(--color-warning)]">
-                {gameFilesCount === 1
-                  ? "Selected file is part of an installed game — removing it may break the game."
-                  : "Selected files are part of an installed game — removing them may break the game."}
-              </div>
-              <div className="text-[var(--color-text-secondary)]">
-                Detected game
-                {inspection.affectedGames.length > 1 ? "s" : ""}:{" "}
-                <strong className="text-[var(--color-text-primary)]">
-                  {inspection.affectedGames.join(", ")}
-                </strong>
-                . To remove the whole game cleanly, uninstall it from its game
-                launcher instead.
+            <div className="flex items-start gap-2">
+              <ShieldAlert
+                className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-warning)]"
+                aria-hidden="true"
+              />
+              <div className="space-y-1">
+                <div className="font-semibold text-[var(--color-warning)]">
+                  {excludedTargets.length === 1
+                    ? "1 protected or unavailable item was removed from this action"
+                    : `${excludedTargets.length.toLocaleString()} protected or unavailable items were removed from this action`}
+                </div>
+                {excludedTargets.length > 0 ? (
+                  <ul className="space-y-0.5 text-[11px] text-[var(--color-text-secondary)]">
+                    {excludedTargets.slice(0, 5).map((item) => (
+                      <li key={item.targetId} className="truncate">
+                        <strong className="text-[var(--color-text-primary)]">
+                          {item.name}
+                        </strong>{" "}
+                        &mdash;{" "}
+                        {item.badgeLabel ??
+                          item.blockMessage ??
+                          "Protected in GRAVITY"}
+                      </li>
+                    ))}
+                    {excludedTargets.length > 5 ? (
+                      <li>
+                        +{(excludedTargets.length - 5).toLocaleString()} more
+                        excluded
+                      </li>
+                    ) : null}
+                  </ul>
+                ) : mixedSelectionNotice ? (
+                  <p className="text-[11px] text-[var(--color-text-secondary)]">
+                    {mixedSelectionNotice}
+                  </p>
+                ) : null}
+                <div className="flex items-center gap-1 pt-0.5 text-[11px] text-[var(--color-text-secondary)]">
+                  <Info className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>
+                    Confirm below only if you want to permanently delete the
+                    remaining verified eligible{" "}
+                    {count === 1 ? "file" : "files"}.
+                  </span>
+                </div>
               </div>
             </div>
           </div>
         ) : null}
 
-        {/* Exact filenames, full paths, and estimated sizes */}
-        <div className="max-h-60 overflow-y-auto divide-y divide-[var(--color-border-subtle)] rounded-[var(--radius-sm)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] text-xs">
-          {inspection.targets.map((target) => (
+        {/* Verified eligible filenames, full paths, and estimated sizes ONLY */}
+        <div className="max-h-60 divide-y divide-[var(--color-border-subtle)] overflow-y-auto rounded-[var(--radius-sm)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] text-xs">
+          {eligibleTargets.map((target) => (
             <div
               key={target.targetId}
               className="flex items-start justify-between gap-3 px-3.5 py-2.5"
@@ -129,27 +163,13 @@ export function ManualDeleteModal({
                   <span className="font-semibold text-[var(--color-text-primary)]">
                     {target.name}
                   </span>
-                  {target.installedGame ? (
-                    <Badge variant="warning">{target.installedGame}</Badge>
-                  ) : null}
-                  {!target.canRemove ? (
-                    <Badge variant="negative">Will Be Skipped</Badge>
-                  ) : target.isCurrentlyInUse ? (
-                    <Badge variant="warning">Currently In Use</Badge>
-                  ) : null}
+                  <Badge variant="neutral">
+                    {target.badgeLabel ?? "User file"}
+                  </Badge>
                 </div>
                 <div className="selectable break-all font-mono text-[11px] text-[var(--color-text-secondary)]">
                   {target.path}
                 </div>
-                {!target.canRemove && target.blockMessage ? (
-                  <div className="flex items-center gap-1 text-[11px] text-[var(--color-warning)]">
-                    <ShieldAlert
-                      className="h-3 w-3 shrink-0"
-                      aria-hidden="true"
-                    />
-                    <span>{target.blockMessage}</span>
-                  </div>
-                ) : null}
               </div>
               <div className="shrink-0 text-right font-mono text-xs font-semibold text-[var(--color-text-primary)] tabular-nums">
                 {formatBytes(target.allocatedBytes, unitSystem)}
@@ -160,16 +180,17 @@ export function ManualDeleteModal({
 
         <details className="text-[11px] text-[var(--color-text-secondary)]">
           <summary className="cursor-pointer font-medium select-none">
-            Details · Safety checks before deletion
+            Details &middot; Safety checks before deletion
           </summary>
           <p className="mt-1.5 leading-relaxed">
-            GRAVITY rechecks each file&rsquo;s NTFS identity, size, timestamps,
-            canonical path, Windows permissions, and system/GRAVITY protection
-            on an exclusive file handle on{" "}
+            GRAVITY rechecks each file&rsquo;s NTFS identity, single hard-link
+            count, size, timestamps, canonical path, Windows permissions, and
+            central OS/app/game protection on an exclusive file handle on{" "}
             <strong>
               {inspection.driveDisplayName} ({inspection.mountPoint})
             </strong>{" "}
-            before deleting, and skips anything that changed or is in use.
+            immediately before deleting, and skips anything that changed or
+            became locked.
           </p>
         </details>
 
@@ -187,9 +208,7 @@ export function ManualDeleteModal({
             onClick={onConfirmDelete}
             disabled={isDeleting || count === 0}
           >
-            {isDeleting
-              ? "Deleting…"
-              : `Delete permanently (${count})`}
+            {isDeleting ? "Deleting…" : `Delete permanently (${count})`}
           </Button>
         </div>
       </div>

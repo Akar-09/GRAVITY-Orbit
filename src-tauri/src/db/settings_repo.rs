@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection};
 
+use crate::domain::cleanup::VerifiedPersonalRoot;
 use crate::domain::error::{AppError, AppResult};
 use crate::domain::settings::UserSettings;
 
@@ -25,6 +26,7 @@ const KEY_AI_SUMMARY_MODE: &str = "ai_summary_mode";
 const KEY_AI_PROVIDER_FORMAT: &str = "ai_provider_format";
 const KEY_AI_ENDPOINT_URL: &str = "ai_endpoint_url";
 const KEY_AI_MODEL_NAME: &str = "ai_model_name";
+const KEY_VERIFIED_PERSONAL_ROOTS: &str = "verified_personal_roots";
 
 pub fn ensure_defaults(conn: &mut Connection) -> AppResult<()> {
     let existing_count: i64 = conn
@@ -279,6 +281,50 @@ pub fn save_settings(conn: &mut Connection, incoming: &UserSettings) -> AppResul
 
 pub fn reset_settings(conn: &mut Connection) -> AppResult<UserSettings> {
     save_settings(conn, &UserSettings::default())
+}
+
+pub fn load_verified_personal_roots(conn: &Connection) -> AppResult<Vec<VerifiedPersonalRoot>> {
+    let raw_opt: Option<String> = match conn.query_row(
+        "SELECT value_json FROM settings WHERE key = ?1",
+        params![KEY_VERIFIED_PERSONAL_ROOTS],
+        |row| row.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => {
+            return Err(AppError::database(
+                "Failed reading verified personal roots.",
+                e,
+            ))
+        }
+    };
+
+    if let Some(raw) = raw_opt {
+        if let Ok(parsed) = serde_json::from_str::<Vec<VerifiedPersonalRoot>>(&raw) {
+            return Ok(parsed);
+        }
+    }
+    Ok(Vec::new())
+}
+
+pub fn save_verified_personal_roots(
+    conn: &mut Connection,
+    roots: &[VerifiedPersonalRoot],
+) -> AppResult<()> {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let value_json = serde_json::to_string(roots).map_err(|e| AppError::Internal(e.to_string()))?;
+    conn.execute(
+        r#"
+        INSERT INTO settings (key, value_json, updated_at)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT(key) DO UPDATE SET
+            value_json = excluded.value_json,
+            updated_at = excluded.updated_at
+        "#,
+        params![KEY_VERIFIED_PERSONAL_ROOTS, value_json, now],
+    )
+    .map_err(|e| AppError::database("Failed saving verified personal roots.", e))?;
+    Ok(())
 }
 
 #[cfg(test)]

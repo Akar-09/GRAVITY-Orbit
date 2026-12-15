@@ -15,8 +15,10 @@ import {
   NAV_ITEMS,
   normalizeOrbitPage,
 } from "../../features/navigation/navigationStore";
+import { useSettingsStore } from "../../features/settings/settingsStore";
 import { formatBytesCompact } from "../../services/format/bytes";
 import { isTauriRuntime } from "../../services/ipc/client";
+import { resolvePlatformProfile } from "../../services/platform/platform";
 import type { VolumeInfo } from "../../types/drive";
 import type { PageId } from "../../types/navigation";
 import type { UnitSystem } from "../../types/settings";
@@ -35,12 +37,12 @@ export interface TitlebarProps {
 const PRIMARY_TABS: readonly {
   readonly id: PageId;
   readonly label: string;
-  readonly shortcut: string;
+  readonly indexNum: number;
 }[] = [
-  { id: "overview", label: "My drive", shortcut: "Alt+1" },
-  { id: "explorer", label: "Files", shortcut: "Alt+2" },
-  { id: "cleanup", label: "Cleanup", shortcut: "Alt+3" },
-  { id: "changes", label: "Changes", shortcut: "Alt+4" },
+  { id: "overview", label: "My drive", indexNum: 1 },
+  { id: "explorer", label: "Files", indexNum: 2 },
+  { id: "cleanup", label: "Cleanup", indexNum: 3 },
+  { id: "changes", label: "Changes", indexNum: 4 },
 ];
 
 function NavTabIcon({ id }: { readonly id: PageId }) {
@@ -72,6 +74,8 @@ export function Titlebar({
   const [isMaximized, setIsMaximized] = useState(false);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const normalizedActive = normalizeOrbitPage(activePage);
+  const appInfo = useSettingsStore((s) => s.appInfo);
+  const platformProfile = resolvePlatformProfile(appInfo);
 
   useEffect(() => {
     if (!isTauriRuntime()) {
@@ -154,7 +158,11 @@ export function Titlebar({
         }
         void handleToggleMaximize();
       }}
-      className="titlebar-drag relative flex h-[var(--titlebar-height)] shrink-0 items-center justify-between border-b border-[#1A2133] bg-[var(--color-bg-header)] pl-6 text-[#F2F1FF] select-none sm:pl-8"
+      className={`titlebar-drag relative flex h-[var(--titlebar-height)] shrink-0 items-center justify-between border-b border-[#1A2133] bg-[var(--color-bg-header)] text-[#F2F1FF] select-none ${
+        platformProfile.usesMacosWindowChrome
+          ? "pr-5 pl-20 sm:pr-6 sm:pl-24"
+          : "pl-6 sm:pl-8"
+      }`}
     >
       {/* Left: GRAVITY Brand Wordmark */}
       <div data-tauri-drag-region className="flex items-center gap-3">
@@ -188,7 +196,7 @@ export function Titlebar({
               onClick={() => onSelectPage(tab.id)}
               onKeyDown={(ev) => handleNavKeyDown(ev, idx)}
               aria-current={isActive ? "page" : undefined}
-              title={`${tab.label} (${tab.shortcut})`}
+              title={`${tab.label} (${platformProfile.navShortcutPrefix}${tab.indexNum})`}
               className={`relative flex h-full cursor-pointer items-center gap-2 px-2.5 text-[13px] transition-colors sm:px-3 ${
                 isActive
                   ? "font-semibold text-[#F7F6FF]"
@@ -239,7 +247,7 @@ export function Titlebar({
           aria-current={isSettingsActive ? "page" : undefined}
           title={
             settingsItem
-              ? `${settingsItem.label} (${settingsItem.shortcutLabel})`
+              ? `${settingsItem.label} (${platformProfile.navShortcutPrefix}5)`
               : "Settings"
           }
           className={`relative flex h-full w-10 cursor-pointer items-center justify-center transition-colors ${
@@ -257,45 +265,47 @@ export function Titlebar({
           ) : null}
         </button>
 
-        <div className="ml-1 flex h-full items-stretch border-l border-[#1A2133]">
-          <button
-            type="button"
-            onClick={() => void handleMinimize()}
-            aria-label="Minimize window"
-            title="Minimize"
-            className="flex w-11 items-center justify-center text-[#9DA6BE] transition-colors hover:bg-[#192136] hover:text-white"
-          >
-            <Minus className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleToggleMaximize()}
-            aria-label={isMaximized ? "Restore window" : "Maximize window"}
-            title={isMaximized ? "Restore Down" : "Maximize"}
-            className="flex w-11 items-center justify-center text-[#9DA6BE] transition-colors hover:bg-[#192136] hover:text-white"
-          >
-            {isMaximized ? (
-              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <Square className="h-3 w-3" aria-hidden="true" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleClose()}
-            aria-label="Close window"
-            title={
-              willHideToTray
-                ? "Hide to system tray (background monitoring active)"
-                : willMinimizeFallback
-                  ? "Minimize to taskbar (system tray unavailable)"
-                  : "Close"
-            }
-            className="flex w-11 items-center justify-center text-[#9DA6BE] transition-colors hover:bg-[#C42B1C] hover:text-white"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </div>
+        {!platformProfile.usesMacosWindowChrome ? (
+          <div className="ml-1 flex h-full items-stretch border-l border-[#1A2133]">
+            <button
+              type="button"
+              onClick={() => void handleMinimize()}
+              aria-label="Minimize window"
+              title="Minimize"
+              className="flex w-11 items-center justify-center text-[#9DA6BE] transition-colors hover:bg-[#192136] hover:text-white"
+            >
+              <Minus className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleToggleMaximize()}
+              aria-label={isMaximized ? "Restore window" : "Maximize window"}
+              title={isMaximized ? "Restore Down" : "Maximize"}
+              className="flex w-11 items-center justify-center text-[#9DA6BE] transition-colors hover:bg-[#192136] hover:text-white"
+            >
+              {isMaximized ? (
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <Square className="h-3 w-3" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleClose()}
+              aria-label="Close window"
+              title={
+                willHideToTray
+                  ? "Hide to system tray (background monitoring active)"
+                  : willMinimizeFallback
+                    ? "Minimize to taskbar (system tray unavailable)"
+                    : "Close"
+              }
+              className="flex w-11 items-center justify-center text-[#9DA6BE] transition-colors hover:bg-[#C42B1C] hover:text-white"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        ) : null}
       </div>
     </header>
   );

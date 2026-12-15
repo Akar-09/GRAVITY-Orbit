@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::path::Path;
+
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::domain::cleanup::{
-    compute_signed_free_delta, CleanupBatchReport, CleanupBatchStatus, CleanupCategory,
-    CleanupEntryKind, CleanupRuleId, CleanupScopeRoot, QuarantineItemRecord, QuarantineItemState,
-    MAX_TERMINAL_QUARANTINE_HISTORY_ROWS,
+    compute_signed_free_delta, normalize_win_path_key, CleanupBatchReport, CleanupBatchStatus,
+    CleanupCategory, CleanupEntryKind, CleanupRuleId, CleanupScopeRoot, QuarantineItemRecord,
+    QuarantineItemState, MAX_TERMINAL_QUARANTINE_HISTORY_ROWS,
 };
 use crate::domain::error::{AppError, AppResult};
 
@@ -73,18 +75,20 @@ pub fn upsert_scope_root(
     label: &str,
     now_iso: &str,
 ) -> AppResult<()> {
+    let normalized_key = normalize_win_path_key(Path::new(root_path));
     conn.execute(
         r#"
         INSERT INTO cleanup_scope_roots (
-            scope_id, volume_id, root_path, label, enabled, added_at, last_previewed_at
+            scope_id, volume_id, root_path, normalized_key, label, enabled, added_at, last_previewed_at
         )
-        VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL)
-        ON CONFLICT(root_path) DO UPDATE SET
+        VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, NULL)
+        ON CONFLICT(normalized_key) DO UPDATE SET
+            root_path = excluded.root_path,
             volume_id = excluded.volume_id,
             label = excluded.label,
             enabled = 1
         "#,
-        params![scope_id, volume_id, root_path, label, now_iso],
+        params![scope_id, volume_id, root_path, normalized_key, label, now_iso],
     )
     .map_err(|e| AppError::database("Failed upserting cleanup scope root.", e))?;
     Ok(())
@@ -408,6 +412,35 @@ pub fn update_quarantine_item_state(
     Ok(())
 }
 
+pub fn set_quarantine_item_state_exact(
+    conn: &Connection,
+    item_id: &str,
+    state: QuarantineItemState,
+    restored_at: Option<&str>,
+    restored_to_path: Option<&str>,
+    last_error: Option<&str>,
+) -> AppResult<()> {
+    conn.execute(
+        r#"
+        UPDATE cleanup_quarantine_items
+        SET state = ?2,
+            restored_at = ?3,
+            restored_to_path = ?4,
+            last_error = ?5
+        WHERE item_id = ?1
+        "#,
+        params![
+            item_id,
+            state.as_db_str(),
+            restored_at,
+            restored_to_path,
+            last_error,
+        ],
+    )
+    .map_err(|e| AppError::database("Failed setting exact quarantine item state.", e))?;
+    Ok(())
+}
+
 fn decode_quarantine_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuarantineItemRecord> {
     let kind_raw: String = row.get(5)?;
     let cat_raw: String = row.get(6)?;
@@ -580,7 +613,7 @@ pub fn list_reconcilable_quarantine_items(
                    quarantine_volume_id, quarantine_slot_path, quarantine_payload_path,
                    state, moved_at, restored_at, restored_to_path, last_error
             FROM cleanup_quarantine_items
-            WHERE state IN ('moving', 'restoring', 'aborted_source_intact', 'missing_payload')
+            WHERE state IN ('moving', 'restoring', 'needs_recovery', 'aborted_source_intact', 'missing_payload')
             ORDER BY moved_at ASC, item_id ASC
             "#,
         )
