@@ -1,7 +1,7 @@
-# GRAVITY Orbit `v1.3.0-rc2-fix2` — Cross-Platform Port & Native Build Status Report
+# GRAVITY Orbit `v1.3.0-rc2-fix3` — Cross-Platform Port & Native Build Status Report
 
 **Product**: GRAVITY — Intelligent Storage Detective (*"Every gigabyte has a story."*)  
-**Milestone Version**: `1.3.0` (Candidate `v1.3.0-rc2-fix2`, continuing from local checkpoint `d99c50c` / GitHub CI branch commit `f3446b9`)  
+**Milestone Version**: `1.3.0` (Candidate `v1.3.0-rc2-fix3`, continuing from local checkpoint `4090ee9` / GitHub CI branch commit `7f112df`)  
 **Local Branch**: `feature/v1.3.0-cross-platform` (branched from the untouched Windows `v1.2.1-rc3` safety checkpoint `3a13015` on `hotfix/v1.2.1-file-deletion-safety`)  
 **Approved CI Build Branch**: [`ci/v1.3.0-rc2-native`](https://github.com/Akar-09/GRAVITY-Orbit/tree/ci/v1.3.0-rc2-native) on `https://github.com/Akar-09/GRAVITY-Orbit` (`main`, release tags, and public downloads remain untouched)  
 **Signing & Publishing Status**: **`UNSIGNED`** *(explicitly labeled unsigned candidate builds; signing, tagging, and public GitHub release publishing remain separate and paused)*
@@ -16,8 +16,8 @@
    - **Targeted Unix Filesystem & Safety Hardening**: Anchored component-by-component `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` traversal (`UnixScanSessionReader`), scan-start mount snapshots catching same-device bind mounts and Btrfs subvolumes without per-dir mount enumeration, `(st_dev, st_ino)` cycle guard, per-volume `is_case_sensitive` (`pathconf(mount, _PC_CASE_SENSITIVE)` + `ATTR_VOL_NAME = 0x0000_2000` on macOS), collision-free non-UTF-8 Linux name encoding with fail-closed safety rejection, and strict read-only fail-closed destructive gating on Linux and macOS.
 2. **Hosted Native CI Progress (`ci/v1.3.0-rc2-native`)**:
    - The owner approved the public CI build branch [`ci/v1.3.0-rc2-native`](https://github.com/Akar-09/GRAVITY-Orbit/tree/ci/v1.3.0-rc2-native), leaving `main`, tags, and public releases unchanged.
-   - In [run `49640496540`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49640496540) (commit [`f3446b9`](https://github.com/Akar-09/GRAVITY-Orbit/commit/f3446b9bd667bd7318ca87595007a42d9b8b49d5)), **Windows x64 passed completely** (`53/53` frontend tests, `93/93` Rust tests, `1` benchmark ignored) and uploaded the unsigned Windows artifact [`16927722209`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49640496540/artifacts/16927722209).
-   - **Ubuntu 24.04**, **Fedora 44**, **macOS 15 Apple Silicon**, and **macOS 15 Intel** all passed `53/53` frontend tests and compiled without any of the previous `fix1` errors, stopping before Rust tests and packaging at two Clippy lints (`clippy::incompatible_msrv` on `Option::is_none_or` in `unix_cleanup_fs.rs:143`, and `clippy::manual_flatten` in `unix_safety_env.rs:145`). **No DEB, RPM, or DMG installer has been produced yet.** Both Clippy lints plus Fedora container `overlay`-root test handling and CI reinstall log-readiness checks are fixed in `v1.3.0-rc2-fix2` for Codex's next CI run.
+   - In [run `49645779329`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49645779329) (Fix 2, commit `7f112df`), **Windows x64 passed completely** (`53/53` frontend tests, `93/93` Rust tests, `1` benchmark ignored) and uploaded the unsigned Windows artifact [`16931155915`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49645779329/artifacts/16931155915).
+   - **Ubuntu 24.04**, **Fedora 44**, **macOS 15 Apple Silicon**, and **macOS 15 Intel** all passed `53/53` frontend tests and cleared both Fix 1 Clippy errors (with `gravity_lib`, the binary, and `tests/unix_native_smoke.rs` passing Clippy cleanly), stopping only on `-D unused-imports` for `use std::fs;` at `src-tauri/tests/perf_bench.rs:2` (used only inside `#[cfg(windows)]`). **No DEB, RPM, or DMG installer has been produced yet.** Fix 3 gates that single import under `#[cfg(windows)]` so the next CI run proceeds through native Linux/macOS Rust tests, packaging, installation, launch, clean shutdown, and reinstall.
 
 ---
 
@@ -38,17 +38,17 @@
 > [!IMPORTANT]
 > **No Untested OS Claims**: GRAVITY does **not** claim macOS 11+ compatibility or untested Linux distributions, and a Windows-only local check cannot verify Unix code behind `#[cfg(unix)]`, `#[cfg(target_os = "linux")]`, or `#[cfg(target_os = "macos")]`. Linux `.deb`/`.rpm` and macOS `.dmg` packages will only be reported as available after the actual files are built and launch-verified by native CI jobs.
 
-| Target OS & Baseline | Arch | Artifact | Signing Status | Native CI Status (as of Run `49640496540`) | Next CI Run Verification Scope (`fix2`) | Destructive Mode |
+| Target OS & Baseline | Arch | Artifact | Signing Status | Native CI Status (as of Run `49645779329`) | Next CI Run Verification Scope (`fix3`) | Destructive Mode |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Windows 10 / 11** | `x86_64` | `GRAVITY_1.3.0_windows_x64-setup-UNSIGNED.exe` & `GRAVITY_1.3.0_windows_x64-UNSIGNED.zip` | `UNSIGNED` | **Verified natively** (local Windows + CI job `152885777631`: `53/53` Vitest, `93/93` Rust, `1` benchmark ignored, artifact [`16927722209`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49640496540/artifacts/16927722209)) | Re-verify full Windows gates & NSIS/portable build | **Enabled** (`v1.2.1-rc3` exclusive-handle verified) |
-| **Linux Ubuntu 24.04 LTS** | `amd64` (`x86_64`) | `GRAVITY_1.3.0_linux_amd64-UNSIGNED.deb` *(not yet built)* | `UNSIGNED` | Passed `53/53` Vitest & compiled; stopped at 2 Clippy lints fixed in `fix2` | Native Clippy (`-D warnings`), `cargo test` (incl. real `/` discovery + `unix_native_smoke`), `.deb` build, `apt` install, `ldd`, desktop entry, Xvfb launch, clean shutdown, remove & reinstall | **Read-only fail-closed** |
-| **Linux Fedora 44** | `x86_64` | `GRAVITY_1.3.0_linux_x86_64-UNSIGNED.rpm` *(not yet built)* | `UNSIGNED` | Passed `53/53` Vitest & compiled; stopped at 2 Clippy lints fixed in `fix2` | Native `fedora:44` Clippy (`-D warnings`), `cargo test` (incl. `overlay` root exclusion + full scan/SQLite/fail-closed smoke), `.rpm` build, `dnf` install, `ldd`, desktop entry, non-root Xvfb launch, clean shutdown, remove & reinstall | **Read-only fail-closed** |
-| **macOS 15 (Apple Silicon)** | `arm64` | `GRAVITY_1.3.0_macos_arm64-UNSIGNED.dmg` *(not yet built)* | `UNSIGNED` *(controlled testing only)* | Passed `53/53` Vitest & compiled; stopped at 2 Clippy lints fixed in `fix2` | Native `arm64` Clippy (`-D warnings`), `cargo test`, `.app`/`.dmg` build, `lipo`, `codesign -dv`, DMG install, native launch, clean shutdown, remove & reinstall | **Read-only fail-closed** |
-| **macOS 15 (Intel)** | `x86_64` | `GRAVITY_1.3.0_macos_x64-UNSIGNED.dmg` *(not yet built)* | `UNSIGNED` *(controlled testing only)* | Passed `53/53` Vitest & compiled; stopped at 2 Clippy lints fixed in `fix2` | Native `x86_64` Clippy (`-D warnings`), `cargo test`, `.app`/`.dmg` build, `lipo`, `codesign -dv`, DMG install, native launch, clean shutdown, remove & reinstall | **Read-only fail-closed** |
+| **Windows 10 / 11** | `x86_64` | `GRAVITY_1.3.0_windows_x64-setup-UNSIGNED.exe` & `GRAVITY_1.3.0_windows_x64-UNSIGNED.zip` | `UNSIGNED` | **Verified natively** (local Windows + CI run `49645779329`: `53/53` Vitest, `93/93` Rust, `1` benchmark ignored, artifact [`16931155915`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49645779329/artifacts/16931155915)) | Re-verify full Windows gates & NSIS/portable build | **Enabled** (`v1.2.1-rc3` exclusive-handle verified) |
+| **Linux Ubuntu 24.04 LTS** | `amd64` (`x86_64`) | `GRAVITY_1.3.0_linux_amd64-UNSIGNED.deb` *(not yet built)* | `UNSIGNED` | Passed `53/53` Vitest; cleared Fix 1 Clippy; stopped only at `tests/perf_bench.rs:2` (`unused-imports`), fixed in `fix3` | Native Clippy (`-D warnings`), both Rust integration test targets + unit tests, `.deb` build, `apt` install, `ldd`, desktop entry, Xvfb launch, clean shutdown, remove & reinstall | **Read-only fail-closed** |
+| **Linux Fedora 44** | `x86_64` | `GRAVITY_1.3.0_linux_x86_64-UNSIGNED.rpm` *(not yet built)* | `UNSIGNED` | Passed `53/53` Vitest; cleared Fix 1 Clippy; stopped only at `tests/perf_bench.rs:2` (`unused-imports`), fixed in `fix3` | Native `fedora:44` Clippy (`-D warnings`), both Rust integration test targets + unit tests (incl. `overlay` root exclusion), `.rpm` build, `dnf` install, `ldd`, desktop entry, non-root Xvfb launch, clean shutdown, remove & reinstall | **Read-only fail-closed** |
+| **macOS 15 (Apple Silicon)** | `arm64` | `GRAVITY_1.3.0_macos_arm64-UNSIGNED.dmg` *(not yet built)* | `UNSIGNED` *(controlled testing only)* | Passed `53/53` Vitest; cleared Fix 1 Clippy; stopped only at `tests/perf_bench.rs:2` (`unused-imports`), fixed in `fix3` | Native `arm64` Clippy (`-D warnings`), both Rust integration test targets + unit tests, `.app`/`.dmg` build, `lipo`, `codesign -dv`, DMG install, native launch, clean shutdown, remove & reinstall | **Read-only fail-closed** |
+| **macOS 15 (Intel)** | `x86_64` | `GRAVITY_1.3.0_macos_x64-UNSIGNED.dmg` *(not yet built)* | `UNSIGNED` *(controlled testing only)* | Passed `53/53` Vitest; cleared Fix 1 Clippy; stopped only at `tests/perf_bench.rs:2` (`unused-imports`), fixed in `fix3` | Native `x86_64` Clippy (`-D warnings`), both Rust integration test targets + unit tests, `.app`/`.dmg` build, `lipo`, `codesign -dv`, DMG install, native launch, clean shutdown, remove & reinstall | **Read-only fail-closed** |
 
 ---
 
-## 4. Quality Gates Executed Locally on Windows x64 (`PASS` for `v1.3.0-rc2-fix2`)
+## 4. Quality Gates Executed Locally on Windows x64 (`PASS` for `v1.3.0-rc2-fix3`)
 
 *(Note: Local checks execute on Windows 10/11 `x64` and verify shared frontend/Rust code and Windows-native providers; Unix-conditional Rust code under `#[cfg(unix)]`, `#[cfg(target_os = "linux")]`, and `#[cfg(target_os = "macos")]` requires native Linux and macOS CI execution.)*
 
@@ -61,20 +61,20 @@
 | **Rust Formatting** | All Rust sources (including Unix files) | `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check` | **PASS** (`0` diffs) |
 | **Rust Clippy (`-D warnings`, MSRV `1.77.2`)** | Windows target (`x86_64-pc-windows-msvc`) | `cargo clippy --offline --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` | **PASS** (`0` warnings, `0` errors) |
 | **Rust Unit, Policy, Diff & Windows Integration Suite** | Windows target (`x86_64-pc-windows-msvc`) | `cargo test --offline --manifest-path src-tauri/Cargo.toml` | **PASS** (**`93/93` lib tests passed**, `0` failed, `1` Phase 08 benchmark ignored; `unix_native_smoke` gated `#![cfg(unix)]`) |
-| **Public Source Export Privacy & Standalone Compile Audit** | Extracted `v1.3.0-rc2-fix2` allowlist (on Windows x64) | Allowlist identifier/credential/history scan + `cargo check --offline` | **PASS** (`0` host/personal/credential/private-report hits across `224` files; extracted archive compiles) |
+| **Public Source Export Privacy & Standalone Compile Audit** | Extracted `v1.3.0-rc2-fix3` allowlist (on Windows x64) | Allowlist identifier/credential/history scan + `cargo check --offline` | **PASS** (`0` host/personal/credential/private-report hits across `224` files; extracted archive compiles) |
 
 ---
 
 ## 5. Staged Local Artifacts & Preserved Releases
 
-*(All prior `dist-release/v1.3.0-rc2-fix1/`, `dist-release/v1.3.0-rc2/`, `dist-release/v1.3.0/`, `dist-release/v1.2.1-rc3/`, `v1.2.1-rc2/`, `v1.2.1/`, `v1.2.0-orbit`, `v1.1.0`, and `v1.0.0` artifacts remain intact and unmodified.)*
+*(All prior `dist-release/v1.3.0-rc2-fix2/`, `dist-release/v1.3.0-rc2-fix1/`, `dist-release/v1.3.0-rc2/`, `dist-release/v1.3.0/`, `dist-release/v1.2.1-rc3/`, `v1.2.1-rc2/`, `v1.2.1/`, `v1.2.0-orbit`, `v1.1.0`, and `v1.0.0` artifacts remain intact and unmodified.)*
 
 | Artifact | Path | Size | SHA-256 | Status |
 | --- | --- | ---: | --- | --- |
-| **Sanitized Allowlisted Source Export (`v1.3.0-rc2-fix2`)** | `dist-release/v1.3.0-rc2-fix2/GRAVITY-Orbit-v1.3.0-rc2-fix2-public-source.zip` | Recorded in `dist-release/v1.3.0-rc2-fix2/artifact-manifest.json` | Recorded in `.sha256` & `artifact-manifest.json` | **Privacy-audited (`0` hits) & standalone `cargo check` verified** — ready for Codex CI push to `ci/v1.3.0-rc2-native` |
-| **Windows x64 NSIS Installer (`UNSIGNED`, local `v1.3.0-rc2`)** | `dist-release/v1.3.0-rc2/GRAVITY_1.3.0_windows_x64-setup-UNSIGNED.exe` | `6,024,851` bytes (`5.75 MiB`) | `58fc64c0c6bce2983c7b0c5bf1bf1bf1668b131e2f0e17946e051268773b5770` | **Verified natively on Windows x64** (plus GitHub Actions run `49640496540` artifact [`16927722209`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49640496540/artifacts/16927722209)) |
+| **Sanitized Allowlisted Source Export (`v1.3.0-rc2-fix3`)** | `dist-release/v1.3.0-rc2-fix3/GRAVITY-Orbit-v1.3.0-rc2-fix3-public-source.zip` | Recorded in `dist-release/v1.3.0-rc2-fix3/artifact-manifest.json` | Recorded in `.sha256` & `artifact-manifest.json` | **Privacy-audited (`0` hits) & standalone `cargo check` verified** — ready for Codex CI push to `ci/v1.3.0-rc2-native` |
+| **Windows x64 NSIS Installer (`UNSIGNED`, local `v1.3.0-rc2`)** | `dist-release/v1.3.0-rc2/GRAVITY_1.3.0_windows_x64-setup-UNSIGNED.exe` | `6,024,851` bytes (`5.75 MiB`) | `58fc64c0c6bce2983c7b0c5bf1bf1bf1668b131e2f0e17946e051268773b5770` | **Verified natively on Windows x64** (plus GitHub Actions run `49645779329` artifact [`16931155915`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49645779329/artifacts/16931155915)) |
 | **Windows x64 Portable Archive (`UNSIGNED`, local `v1.3.0-rc2`)** | `dist-release/v1.3.0-rc2/GRAVITY_1.3.0_windows_x64-UNSIGNED.zip` | `8,061,909` bytes (`7.69 MiB`) | `c949abb454fe12c4b9ca4b839055096b566af844e8d3daed55b9a64fe37a976c` | **Verified natively on Windows x64** |
-| **Linux `.deb` / `.rpm` & macOS `arm64` / `x64` `.dmg`** | Not yet produced | N/A | N/A | **Pending next CI run on `ci/v1.3.0-rc2-native` with `v1.3.0-rc2-fix2`** |
+| **Linux `.deb` / `.rpm` & macOS `arm64` / `x64` `.dmg`** | Not yet produced | N/A | N/A | **Pending next CI run on `ci/v1.3.0-rc2-native` with `v1.3.0-rc2-fix3`** |
 
 ---
 
@@ -107,7 +107,25 @@ Baseline GitHub Actions run [`49640496540`](https://github.com/Akar-09/GRAVITY-O
 
 ---
 
-## 8. macOS Unsigned Testing Notice & Release Recommendation
+## 8. Third Native CI Run (`49645779329`, commit `7f112df`) Results & `v1.3.0-rc2-fix3` Correction
+
+GitHub Actions run [`49645779329`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49645779329) on [`ci/v1.3.0-rc2-native`](https://github.com/Akar-09/GRAVITY-Orbit/tree/ci/v1.3.0-rc2-native) at commit `7f112df` (Fix 2):
+
+| Job | Runner | Final Status | Recorded Result |
+| --- | --- | --- | --- |
+| **Windows x64** | `windows-latest` | **PASS (`success`)** | Passed `53/53` frontend tests, `93/93` Rust tests (`1` explicit performance benchmark ignored), NSIS + portable build, and uploaded unsigned Windows artifact [`16931155915`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49645779329/artifacts/16931155915). |
+| **Linux Ubuntu 24.04 `.deb`** ([`152904721956`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49645779329/job/152904721956)) | `ubuntu-24.04` | **FAIL (`failure`)** | Passed `53/53` frontend tests and cleared both Fix 1 Clippy errors; stopped only on `-D unused-imports` for `use std::fs;` at `src-tauri/tests/perf_bench.rs:2`. No `.deb` produced. |
+| **Linux Fedora 44 `.rpm`** ([`152904721530`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49645779329/job/152904721530)) | `fedora:44` container | **FAIL (`failure`)** | Passed `53/53` frontend tests and cleared both Fix 1 Clippy errors; stopped only on `-D unused-imports` at `src-tauri/tests/perf_bench.rs:2`. No `.rpm` produced. |
+| **macOS 15 Apple Silicon** ([`152904722673`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49645779329/job/152904722673)) | `macos-15` (`arm64`) | **FAIL (`failure`)** | Passed `53/53` frontend tests and cleared both Fix 1 Clippy errors; stopped only on `-D unused-imports` at `src-tauri/tests/perf_bench.rs:2`. No `arm64` `.dmg` produced. |
+| **macOS 15 Intel** ([`152904722253`](https://github.com/Akar-09/GRAVITY-Orbit/actions/runs/49645779329/job/152904722253)) | `macos-15-intel` (`x86_64`) | **FAIL (`failure`)** | Passed `53/53` frontend tests and cleared both Fix 1 Clippy errors; stopped only on `-D unused-imports` at `src-tauri/tests/perf_bench.rs:2`. No `x64` `.dmg` produced. |
+
+### Targeted Correction Applied in `v1.3.0-rc2-fix3`
+
+- **Integration-Test Import Gate (`src-tauri/tests/perf_bench.rs:2`)**: Added `#[cfg(windows)]` immediately above `use std::fs;` because `fs::create_dir_all` and `fs::write` are only invoked inside the `#[cfg(windows)]` NTFS benchmark block (lines 189–258). Audited every remaining import in `tests/perf_bench.rs` and confirmed all others are used by the cross-platform synthetic benchmark. Preserves MSRV `1.77.2`, strict `cargo clippy --all-targets -- -D warnings`, both integration test targets (`tests/perf_bench.rs` and `tests/unix_native_smoke.rs`), Fedora `overlay` filtering, CI reinstall readiness checks, Windows system-file protections, and fail-closed read-only Linux/macOS cleanup mode.
+
+---
+
+## 9. macOS Unsigned Testing Notice & Release Recommendation
 
 - **macOS Signing / Notarization**: Unsigned macOS `.dmg` packages produced by CI without Apple Developer credentials are strictly for **controlled testing**, not untrusted public distribution. Never instruct users to disable Gatekeeper or SIP. Public macOS distribution requires Apple **Developer ID Application** code signing and notarization (`codesign --verify --deep --strict` and `spctl -a -t exec -vv GRAVITY.app`) as a separate release step.
-- **Recommendation**: Hand off `dist-release/v1.3.0-rc2-fix2/GRAVITY-Orbit-v1.3.0-rc2-fix2-public-source.zip` to Codex to fast-forward [`ci/v1.3.0-rc2-native`](https://github.com/Akar-09/GRAVITY-Orbit/tree/ci/v1.3.0-rc2-native) and trigger the next native CI run. Verify actual package creation, installation, launch, clean shutdown, and reinstall across Ubuntu `amd64` `.deb`, Fedora `x86_64` `.rpm`, macOS Apple Silicon `.dmg`, and macOS Intel `.dmg` before approving any public release update.
+- **Recommendation**: Hand off `dist-release/v1.3.0-rc2-fix3/GRAVITY-Orbit-v1.3.0-rc2-fix3-public-source.zip` to Codex to fast-forward [`ci/v1.3.0-rc2-native`](https://github.com/Akar-09/GRAVITY-Orbit/tree/ci/v1.3.0-rc2-native) and trigger the next native CI run. That run must exercise both Rust integration test targets (`perf_bench` + `unix_native_smoke`), package creation, installation, launch, clean shutdown, and reinstall across Ubuntu `amd64` `.deb`, Fedora `x86_64` `.rpm`, macOS Apple Silicon `.dmg`, and macOS Intel `.dmg` before approving any public release update.
