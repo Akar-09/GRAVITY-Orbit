@@ -1661,6 +1661,47 @@ fn is_temp_extension(leaf_name: &str) -> bool {
     lower.ends_with(".tmp") || lower.ends_with(".temp")
 }
 
+/// Extracts `(parent, leaf_name)` for structural read-only scan-tree classification using the
+/// syntax of `os_family`: Windows paths split on validated `\` / `/` separators (preserving drive
+/// roots like `C:\`) even when evaluated on Unix hosts, while Linux/macOS preserve native POSIX
+/// `Path::parent()` / `Path::file_name()` semantics including literal backslashes and exact case.
+fn split_structural_parent_and_leaf_for_os(
+    path: &Path,
+    os_family: HostOsFamily,
+) -> (Option<PathBuf>, String) {
+    match os_family {
+        HostOsFamily::Windows => {
+            let raw = path.to_string_lossy();
+            let trimmed = raw.trim_end_matches(['\\', '/']);
+            if trimmed.len() <= 2 && trimmed.ends_with(':') {
+                return (None, String::new());
+            }
+            if let Some(sep_idx) = trimmed.rfind(['\\', '/']) {
+                let leaf = trimmed[sep_idx + 1..].to_string();
+                let parent_slice = &trimmed[..sep_idx];
+                let parent = if parent_slice.is_empty() {
+                    None
+                } else if parent_slice.len() == 2 && parent_slice.ends_with(':') {
+                    Some(PathBuf::from(format!("{parent_slice}\\")))
+                } else {
+                    Some(PathBuf::from(parent_slice))
+                };
+                (parent, leaf)
+            } else {
+                (None, trimmed.to_string())
+            }
+        }
+        HostOsFamily::Linux | HostOsFamily::Macos => {
+            let leaf = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let parent = path.parent().map(Path::to_path_buf);
+            (parent, leaf)
+        }
+    }
+}
+
 /// Fast, zero-I/O structural safety classification for scan-tree rows (`get_largest_files` and
 /// `get_explorer_listing`). Identifies structurally protected OS/app/game/profile entries
 /// immediately and prevents non-user files from appearing in `Large user files`, while never
@@ -1704,10 +1745,7 @@ pub fn classify_scanned_tree_path(
 
     let sys_temp = ctx.effective_system_temp();
     let user_prof = ctx.effective_current_user_profile();
-    let leaf_name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let (parent_path, leaf_name) = split_structural_parent_and_leaf_for_os(path, os_family);
 
     // Root-level file directly on an OS volume (e.g. `C:\unknown_boot_flag.dat` or `/unknown_root_file`)
     let mount_key = ctx.norm_key(mount_root);
@@ -1745,7 +1783,7 @@ pub fn classify_scanned_tree_path(
         };
     }
 
-    let parent_temp_kind = path.parent().and_then(|p| {
+    let parent_temp_kind = parent_path.as_deref().and_then(|p| {
         classify_known_temp_directory_on_mount_for_os(
             p,
             mount_root,
@@ -3560,12 +3598,56 @@ mod tests {
             r"\\fileserver\share\archive.zip",
         ] {
             assert!(
-                validate_raw_path_hygiene(bad).is_err(),
+                validate_raw_path_hygiene_for_os(bad, HostOsFamily::Windows).is_err(),
                 "expected hygiene rejection for '{bad}'"
             );
         }
 
-        assert!(validate_raw_path_hygiene(r"C:\Users\Alice\Videos\family_trip.mp4").is_ok());
+        assert!(validate_raw_path_hygiene_for_os(
+            r"C:\Users\Alice\Videos\family_trip.mp4",
+            HostOsFamily::Windows
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn splits_structural_windows_paths_cross_platform_while_preserving_posix_semantics() {
+        let (win_parent, win_leaf) = split_structural_parent_and_leaf_for_os(
+            Path::new(r"C:\Users\Alice\AppData\Local\Temp\MSI8f21.tmp"),
+            HostOsFamily::Windows,
+        );
+        assert_eq!(
+            win_parent.as_deref(),
+            Some(Path::new(r"C:\Users\Alice\AppData\Local\Temp"))
+        );
+        assert_eq!(win_leaf, "MSI8f21.tmp");
+
+        let (root_parent, root_leaf) = split_structural_parent_and_leaf_for_os(
+            Path::new(r"C:\pagefile.sys"),
+            HostOsFamily::Windows,
+        );
+        assert_eq!(root_parent.as_deref(), Some(Path::new(r"C:\")));
+        assert_eq!(root_leaf, "pagefile.sys");
+
+        let (posix_parent, posix_leaf) = split_structural_parent_and_leaf_for_os(
+            Path::new("/home/alice/Videos/KeepCase.TMP"),
+            HostOsFamily::Linux,
+        );
+        assert_eq!(
+            posix_parent.as_deref(),
+            Some(Path::new("/home/alice/Videos"))
+        );
+        assert_eq!(posix_leaf, "KeepCase.TMP");
+
+        #[cfg(unix)]
+        {
+            let (lit_parent, lit_leaf) = split_structural_parent_and_leaf_for_os(
+                Path::new(r"/home/alice/Videos/Keep\LiteralCase.TMP"),
+                HostOsFamily::Linux,
+            );
+            assert_eq!(lit_parent.as_deref(), Some(Path::new("/home/alice/Videos")));
+            assert_eq!(lit_leaf, r"Keep\LiteralCase.TMP");
+        }
     }
 
     #[test]

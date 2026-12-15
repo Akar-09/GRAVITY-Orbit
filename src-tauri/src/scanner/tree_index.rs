@@ -1976,14 +1976,34 @@ mod tests {
     #[test]
     fn queries_largest_files_across_nested_directories_with_category_filter() {
         let tree = build_sample_tree();
+        let win_env = SafetyEnvironmentSnapshot {
+            os_family: crate::domain::platform::HostOsFamily::Windows,
+            ..SafetyEnvironmentSnapshot::default()
+        };
+        let unverified_ctx = SafetyPolicyContext {
+            expected_volume_id: "vol:{test-d}",
+            mount_root: Path::new("D:\\"),
+            app_local_data_dir: Path::new(""),
+            active_quarantine_root: Path::new(""),
+            default_quarantine_root: Path::new(""),
+            env: &win_env,
+            verified_personal_roots: &[],
+            current_user_profile_override: None,
+            system_temp_override: None,
+            volume_has_windows_dir: false,
+        };
+
         let top = tree
-            .query_largest_files(&LargestFilesRequest {
-                volume_id: "vol:{test-d}".into(),
-                scan_id: "scan-test-1".into(),
-                scope: LargestFilesScope::AllFiles,
-                category_filter: None,
-                limit: 3,
-            })
+            .query_largest_files_with_policy(
+                &LargestFilesRequest {
+                    volume_id: "vol:{test-d}".into(),
+                    scan_id: "scan-test-1".into(),
+                    scope: LargestFilesScope::AllFiles,
+                    category_filter: None,
+                    limit: 3,
+                },
+                &unverified_ctx,
+            )
             .expect("largest files query");
 
         assert_eq!(top.items.len(), 3);
@@ -1996,19 +2016,21 @@ mod tests {
 
         // Without a verified personal root on D:\, `UserFiles` stays empty (`unverified_files_matched > 0`)
         let unverified_user_query = tree
-            .query_largest_files(&LargestFilesRequest {
-                volume_id: "vol:{test-d}".into(),
-                scan_id: "scan-test-1".into(),
-                scope: LargestFilesScope::UserFiles,
-                category_filter: Some(FileCategory::Videos),
-                limit: 10,
-            })
+            .query_largest_files_with_policy(
+                &LargestFilesRequest {
+                    volume_id: "vol:{test-d}".into(),
+                    scan_id: "scan-test-1".into(),
+                    scope: LargestFilesScope::UserFiles,
+                    category_filter: Some(FileCategory::Videos),
+                    limit: 10,
+                },
+                &unverified_ctx,
+            )
             .expect("unverified largest videos");
         assert!(unverified_user_query.items.is_empty());
         assert_eq!(unverified_user_query.unverified_files_matched, 2);
 
         // Once `D:\Media` is registered as a verified personal root, `UserFiles` surfaces those videos
-        let default_env = SafetyEnvironmentSnapshot::default();
         let verified_roots = vec![std::path::PathBuf::from(r"D:\Media")];
         let verified_ctx = SafetyPolicyContext {
             expected_volume_id: "vol:{test-d}",
@@ -2016,7 +2038,7 @@ mod tests {
             app_local_data_dir: Path::new(""),
             active_quarantine_root: Path::new(""),
             default_quarantine_root: Path::new(""),
-            env: &default_env,
+            env: &win_env,
             verified_personal_roots: &verified_roots,
             current_user_profile_override: None,
             system_temp_override: None,
