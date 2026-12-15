@@ -207,6 +207,9 @@ jobs:
           DEB_OUT="artifacts/linux-deb-x64/GRAVITY_1.3.0_linux_amd64-UNSIGNED.deb"
 
           dpkg-deb --info "$DEB_OUT"
+          DEB_PKG="$(dpkg-deb -f "$DEB_OUT" Package)"
+          test -n "$DEB_PKG"
+          echo "Debian package name: $DEB_PKG"
           sudo apt-get install -y "./$DEB_OUT"
 
           test -x /usr/bin/gravity
@@ -238,6 +241,8 @@ jobs:
           run_packaged_launch_smoke() {
             local phase="$1"
             echo "=== Packaged .deb GUI smoke launch ($phase) ==="
+            local prev_ready_count
+            prev_ready_count="$( (grep -h "GRAVITY backend initialization complete" "$ISO_DATA"/logs/*.log 2>/dev/null || true) | wc -l | tr -d ' ' )"
             WEBKIT_DISABLE_COMPOSITING_MODE=1 \
             WEBKIT_DISABLE_DMABUF_RENDERER=1 \
             LIBGL_ALWAYS_SOFTWARE=1 \
@@ -255,7 +260,9 @@ jobs:
                 cat "$ISO_DATA"/logs/*.log 2>/dev/null || true
                 exit 1
               fi
-              if [ -f "$ISO_DATA/gravity.db" ] && grep -q "GRAVITY backend initialization complete" "$ISO_DATA"/logs/*.log 2>/dev/null; then
+              local cur_ready_count
+              cur_ready_count="$( (grep -h "GRAVITY backend initialization complete" "$ISO_DATA"/logs/*.log 2>/dev/null || true) | wc -l | tr -d ' ' )"
+              if [ -f "$ISO_DATA/gravity.db" ] && [ "$cur_ready_count" -gt "$prev_ready_count" ]; then
                 ready=1
                 break
               fi
@@ -291,7 +298,7 @@ jobs:
           printf 'preserve-scan-history-v130\n' > "$ISO_DATA/sentinel.txt"
 
           # Uninstall must remove binary while preserving user history/settings
-          sudo apt-get remove -y gravity
+          sudo apt-get remove -y "$DEB_PKG"
           test ! -x /usr/bin/gravity
           test -f "$ISO_DATA/gravity.db"
           test -f "$ISO_DATA/sentinel.txt"
@@ -395,6 +402,9 @@ jobs:
 
           rpm -qip "$RPM_OUT"
           rpm -qpR "$RPM_OUT"
+          RPM_PKG="$(rpm -qp --qf '%{NAME}\n' "$RPM_OUT")"
+          test -n "$RPM_PKG"
+          echo "RPM package name: $RPM_PKG"
           dnf install -y "$RPM_OUT"
 
           test -x /usr/bin/gravity
@@ -429,6 +439,8 @@ jobs:
           run_rpm_launch_smoke() {
             local phase="$1"
             echo "=== Packaged .rpm GUI smoke launch ($phase) ==="
+            local prev_ready_count
+            prev_ready_count="$( (grep -h "GRAVITY backend initialization complete" "$ISO_DATA"/logs/*.log 2>/dev/null || true) | wc -l | tr -d ' ' )"
             runuser -u gravitytester -- env \
               HOME=/home/gravitytester \
               WEBKIT_DISABLE_COMPOSITING_MODE=1 \
@@ -448,7 +460,9 @@ jobs:
                 cat "$ISO_DATA"/logs/*.log 2>/dev/null || true
                 exit 1
               fi
-              if [ -f "$ISO_DATA/gravity.db" ] && grep -q "GRAVITY backend initialization complete" "$ISO_DATA"/logs/*.log 2>/dev/null; then
+              local cur_ready_count
+              cur_ready_count="$( (grep -h "GRAVITY backend initialization complete" "$ISO_DATA"/logs/*.log 2>/dev/null || true) | wc -l | tr -d ' ' )"
+              if [ -f "$ISO_DATA/gravity.db" ] && [ "$cur_ready_count" -gt "$prev_ready_count" ]; then
                 ready=1
                 break
               fi
@@ -486,7 +500,7 @@ jobs:
           run_rpm_launch_smoke "install"
           runuser -u gravitytester -- sh -c "printf 'preserve-rpm-history\n' > '$ISO_DATA/sentinel.txt'"
 
-          dnf remove -y gravity
+          dnf remove -y "$RPM_PKG"
           test ! -x /usr/bin/gravity
           test -f "$ISO_DATA/gravity.db"
           test -f "$ISO_DATA/sentinel.txt"
@@ -603,7 +617,9 @@ jobs:
           ditto "$MOUNT_DIR/GRAVITY.app" "$INSTALL_DIR/GRAVITY.app"
           hdiutil detach "$MOUNT_DIR"
 
-          BIN_PATH="$INSTALL_DIR/GRAVITY.app/Contents/MacOS/gravity"
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INSTALL_DIR/GRAVITY.app/Contents/Info.plist")"
+          test -n "$EXEC_NAME"
+          BIN_PATH="$INSTALL_DIR/GRAVITY.app/Contents/MacOS/$EXEC_NAME"
           test -x "$BIN_PATH"
           ACTUAL_LIPO="$(lipo -archs "$BIN_PATH")"
           echo "Verified Mach-O arch: $ACTUAL_LIPO"
@@ -615,6 +631,8 @@ jobs:
           run_macos_launch_smoke() {
             local phase="$1"
             echo "=== Packaged macOS .app native launch smoke ($phase) ==="
+            local prev_ready_count
+            prev_ready_count="$( (grep -h "GRAVITY backend initialization complete" "$ISO_DATA"/logs/*.log 2>/dev/null || true) | wc -l | tr -d ' ' )"
             GRAVITY_APP_DATA_DIR="$ISO_DATA" \
             GRAVITY_INSTANCE_KEY="$ISO_KEY" \
             "$BIN_PATH" >"$ISO_DATA/launch_${phase}.log" 2>&1 &
@@ -628,7 +646,9 @@ jobs:
                 cat "$ISO_DATA"/logs/*.log 2>/dev/null || true
                 exit 1
               fi
-              if [ -f "$ISO_DATA/gravity.db" ] && grep -q "GRAVITY backend initialization complete" "$ISO_DATA"/logs/*.log 2>/dev/null; then
+              local cur_ready_count
+              cur_ready_count="$( (grep -h "GRAVITY backend initialization complete" "$ISO_DATA"/logs/*.log 2>/dev/null || true) | wc -l | tr -d ' ' )"
+              if [ -f "$ISO_DATA/gravity.db" ] && [ "$cur_ready_count" -gt "$prev_ready_count" ]; then
                 ready=1
                 break
               fi

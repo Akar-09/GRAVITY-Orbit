@@ -50,27 +50,26 @@ fn native_unix_real_volume_discovery_reports_truthful_root_mount_and_capacity() 
     let volumes = provider
         .list_volumes()
         .expect("native OS volume discovery must succeed under standard non-root user");
-    assert!(
-        !volumes.is_empty(),
-        "expected at least one local mounted volume"
-    );
-
-    let root = volumes
-        .iter()
-        .find(|v| v.mount_point == "/")
-        .expect("root volume '/' must be discovered");
-    assert_eq!(root.status, VolumeStatus::Ready);
-    let cap = root
-        .capacity
-        .as_ref()
-        .expect("root volume must report real capacity");
-    assert!(cap.total_bytes > 0);
-    assert!(cap.free_bytes <= cap.total_bytes);
-    assert_eq!(cap.used_bytes + cap.free_bytes, cap.total_bytes);
-    assert!(cap.available_free_bytes <= cap.free_bytes);
 
     #[cfg(target_os = "macos")]
     {
+        assert!(
+            !volumes.is_empty(),
+            "expected at least one local mounted volume"
+        );
+        let root = volumes
+            .iter()
+            .find(|v| v.mount_point == "/")
+            .expect("root volume '/' must be discovered");
+        assert_eq!(root.status, VolumeStatus::Ready);
+        let cap = root
+            .capacity
+            .as_ref()
+            .expect("root volume must report real capacity");
+        assert!(cap.total_bytes > 0);
+        assert!(cap.free_bytes <= cap.total_bytes);
+        assert_eq!(cap.used_bytes + cap.free_bytes, cap.total_bytes);
+        assert!(cap.available_free_bytes <= cap.free_bytes);
         assert!(
             !volumes
                 .iter()
@@ -85,6 +84,58 @@ fn native_unix_real_volume_discovery_reports_truthful_root_mount_and_capacity() 
 
     #[cfg(target_os = "linux")]
     {
+        use gravity_lib::platform::linux_drives::{
+            is_eligible_local_linux_mount, parse_linux_mountinfo,
+        };
+
+        let raw_mountinfo =
+            fs::read_to_string("/proc/self/mountinfo").expect("read /proc/self/mountinfo");
+        let parsed = parse_linux_mountinfo(&raw_mountinfo);
+        let root_entry = parsed
+            .iter()
+            .find(|e| e.mount_point == "/")
+            .expect("Linux /proc/self/mountinfo must contain a '/' root entry");
+
+        if is_eligible_local_linux_mount(root_entry) {
+            // Real local Linux root filesystem (e.g. ext4/xfs/btrfs on Ubuntu 24.04 runner or desktop):
+            // `/` must be reported with Ready status and truthful capacity.
+            assert!(
+                !volumes.is_empty(),
+                "expected at least one local mounted volume on real Linux root"
+            );
+            let root = volumes
+                .iter()
+                .find(|v| v.mount_point == "/")
+                .expect("eligible local Linux root volume '/' must be discovered");
+            assert_eq!(root.status, VolumeStatus::Ready);
+            let cap = root
+                .capacity
+                .as_ref()
+                .expect("root volume must report real capacity");
+            assert!(cap.total_bytes > 0);
+            assert!(cap.free_bytes <= cap.total_bytes);
+            assert_eq!(cap.used_bytes + cap.free_bytes, cap.total_bytes);
+            assert!(cap.available_free_bytes <= cap.free_bytes);
+        } else {
+            // Containerized virtual root (e.g. `overlay` inside Fedora 44 CI container):
+            // GRAVITY intentionally excludes virtual/overlay filesystems rather than exposing them.
+            assert!(
+                !volumes.iter().any(|v| v.mount_point == "/"),
+                "virtual/container root filesystem '{}' at '/' must stay excluded from user volumes",
+                root_entry.fs_type
+            );
+        }
+
+        // Every visible local volume (if any exist in the host/container) must satisfy truthful capacity invariants.
+        for vol in &volumes {
+            if let Some(cap) = vol.capacity.as_ref() {
+                assert!(cap.total_bytes > 0);
+                assert!(cap.free_bytes <= cap.total_bytes);
+                assert_eq!(cap.used_bytes + cap.free_bytes, cap.total_bytes);
+                assert!(cap.available_free_bytes <= cap.free_bytes);
+            }
+        }
+
         for forbidden in ["/proc", "/sys", "/dev", "/run"] {
             assert!(
                 !volumes.iter().any(|v| v.mount_point == forbidden),

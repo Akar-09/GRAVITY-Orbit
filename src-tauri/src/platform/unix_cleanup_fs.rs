@@ -138,10 +138,11 @@ mod imp {
                 let mk = normalize_path_key_for_os(&mp, os_family);
                 if is_same_or_descendant_key(&path_key, &mk) {
                     let score = mk.len();
-                    if best
-                        .as_ref()
-                        .is_none_or(|(best_len, _, _)| score >= *best_len)
-                    {
+                    let take_candidate = match best.as_ref() {
+                        None => true,
+                        Some((best_len, _, _)) => score >= *best_len,
+                    };
+                    if take_candidate {
                         best = Some((score, v.volume_id, mp));
                     }
                 }

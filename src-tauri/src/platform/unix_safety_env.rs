@@ -142,18 +142,19 @@ mod imp {
                 }
             }
 
-            for dir_opt in [
+            for d in [
                 dirs::desktop_dir(),
                 dirs::document_dir(),
                 dirs::download_dir(),
                 dirs::audio_dir(),
                 dirs::picture_dir(),
                 dirs::video_dir(),
-            ] {
-                if let Some(d) = dir_opt {
-                    if d != *home && d != Path::new("/") && !approved_personal_dirs.contains(&d) {
-                        approved_personal_dirs.push(d);
-                    }
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if d != *home && d != Path::new("/") && !approved_personal_dirs.contains(&d) {
+                    approved_personal_dirs.push(d);
                 }
             }
 
