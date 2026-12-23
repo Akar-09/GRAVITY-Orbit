@@ -6,6 +6,8 @@ import type {
   ManualDeleteInspectionSummary,
   ManualDeleteTargetInspection,
 } from "../../types/cleanup";
+import type { VolumeInfo } from "../../types/drive";
+import type { ScanSummary } from "../../types/scan";
 import {
   createManualDeleteStore,
   normalizeWinPathKey,
@@ -698,5 +700,213 @@ describe("manualDeleteStore v1.2.1 safety policy enforcement", () => {
     expect(store.getState().contextMenu).toBeNull();
     expect(store.getState().confirmModalOpen).toBe(false);
     expect(store.getState().isFileLiveEligible(volId, fUser.path)).toBe(false);
+  });
+
+  it("defaults to Recycle Bin, re-inspects for deliberate Permanent Delete, and ignores stale scans during post-removal rescan", async () => {
+    const volId = "vol:{d-direct}";
+    const requestedModes: Array<string | undefined> = [];
+    const revokedSessions: Array<string | null> = [];
+    let sessionCounter = 0;
+
+    const mockApi = {
+      inspectFilesSafety: async (
+        volumeId: string,
+        paths: readonly string[],
+      ): Promise<BatchSafetyInspectionResponse> => ({
+        volumeId,
+        inspectedAt: "2026-12-16T22:00:00.000Z",
+        items: paths.map((p) =>
+          makeSafetyItem(p, {
+            entryKind: p.endsWith("FastViewer") ? "directory" : "file",
+            reasonCode: p.endsWith("FastViewer")
+              ? "standalone_portable_app"
+              : "approved_user_location",
+            badgeLabel: p.endsWith("FastViewer")
+              ? "Standalone app folder"
+              : "User file",
+          }),
+        ),
+      }),
+      inspectManualDeleteTargets: async (
+        volumeId: string,
+        paths: readonly string[],
+        removalMode?: "recycle_bin" | "permanent_delete",
+      ): Promise<ManualDeleteInspectionSummary> => {
+        requestedModes.push(removalMode);
+        sessionCounter += 1;
+        const targets = paths.map((p, idx) =>
+          toManualTarget(
+            makeSafetyItem(p, {
+              entryKind: p.endsWith("FastViewer") ? "directory" : "file",
+            }),
+            idx,
+          ),
+        );
+        return {
+          sessionId: `sess-${removalMode ?? "default"}-${sessionCounter}`,
+          volumeId,
+          driveDisplayName: "Data (D:)",
+          mountPoint: "D:\\",
+          removalMode: removalMode ?? "recycle_bin",
+          targets,
+          eligibleTargets: targets,
+          excludedTargets: [],
+          removableCount: targets.length,
+          blockedCount: 0,
+          totalEstimatedBytes: targets.reduce((s, t) => s + t.allocatedBytes, 0),
+          hasInstalledGameFiles: false,
+          affectedGames: [],
+        };
+      },
+      revokeManualDeleteSessions: async (params?: {
+        sessionId?: string | null;
+      }) => {
+        revokedSessions.push(params?.sessionId ?? null);
+        return 1;
+      },
+      executeManualDelete: async () => ({
+        deletionId: "del-rescan-1",
+        volumeId: volId,
+        driveDisplayName: "Data (D:)",
+        mountPoint: "D:\\",
+        removalMode: "permanent_delete" as const,
+        isStableVolumeId: true,
+        recycleBinUnavailablePaths: [],
+        startedAt: "2026-12-16T22:01:00.000Z",
+        finishedAt: "2026-12-16T22:01:01.000Z",
+        status: "completed" as const,
+        requestedFilesCount: 1,
+        deletedFilesCount: 1,
+        skippedFilesCount: 0,
+        deletedLogicalBytes: 500 * 1024 * 1024,
+        deletedAllocatedBytes: 500 * 1024 * 1024,
+        volumeFreeBytesBefore: 20_000_000_000,
+        volumeFreeBytesAfter: 20_524_288_000,
+        volumeFreeDeltaBytes: 524_288_000,
+        freeSpaceExplanation: "Permanently deleted 1 item.",
+        itemOutcomes: [
+          {
+            candidateId: "mtarget-1",
+            name: "FastViewer",
+            path: "D:\\PortableTools\\FastViewer",
+            entryKind: "directory" as const,
+            deleted: true,
+            logicalBytes: 500 * 1024 * 1024,
+            allocatedBytes: 500 * 1024 * 1024,
+            skipReason: null,
+            message: "Deleted directory tree.",
+          },
+        ],
+      }),
+    } as unknown as CleanupService;
+
+    const store = createManualDeleteStore(mockApi);
+    const portableDir = {
+      path: "D:\\PortableTools\\FastViewer",
+      name: "FastViewer",
+      entryKind: "directory" as const,
+      estimatedBytes: 500 * 1024 * 1024,
+    };
+
+    await store
+      .getState()
+      .inspectVisibleFilesSafety(volId, "scan-old", [portableDir.path]);
+    expect(store.getState().isFileLiveEligible(volId, portableDir.path)).toBe(
+      true,
+    );
+
+    // 1. Right-click defaults to Recycle Bin; choosing Delete permanently revokes recycle session & opens permanent_delete session!
+    await store.getState().openContextMenuForFile({
+      x: 100,
+      y: 100,
+      volumeId: volId,
+      clickedFile: portableDir,
+    });
+    expect(requestedModes).toEqual(["recycle_bin"]);
+    expect(store.getState().contextMenu?.inspection?.removalMode).toBe(
+      "recycle_bin",
+    );
+
+    store.getState().openConfirmationFromContextMenu("permanent_delete");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(revokedSessions).toContain("sess-recycle_bin-1");
+    expect(requestedModes).toEqual(["recycle_bin", "permanent_delete"]);
+    expect(store.getState().activeInspection?.removalMode).toBe(
+      "permanent_delete",
+    );
+
+    // 2. Execute deletion & start post-removal rescan with an existing older finished scan in scanStore
+    const report = await store.getState().executeConfirmedDelete({
+      activeScanId: "scan-old",
+    });
+    expect(report?.deletedFilesCount).toBe(1);
+
+    const oldSummary = {
+      scanId: "scan-old",
+      volumeId: volId,
+      outcome: "completed",
+    } as ScanSummary;
+
+    let releaseStart!: () => void;
+    const startGate = new Promise<string>((resolve) => {
+      releaseStart = () => resolve("scan-fresh-after-delete");
+    });
+    let readFreshCalls = 0;
+    const readFresh = async () => {
+      readFreshCalls += 1;
+      return {
+        volumeId: volId,
+        isStableId: true,
+        capacity: { freeBytes: 20_524_288_000 },
+      } as VolumeInfo;
+    };
+
+    const rescanPromise = store.getState().beginPostRemovalRescan({
+      report: report!,
+      activeScan: null,
+      isCleanupScanBusy: false,
+      startScan: () => startGate,
+      getScanSnapshot: () => ({
+        activeScan: null,
+        lastAttemptByVolume: { [volId]: oldSummary },
+        errorByVolume: {},
+      }),
+      readFreshVolume: readFresh,
+    });
+
+    // Stale scan MUST be ignored while scanId is pending!
+    await store.getState().handleObservedRemovalScanResult(oldSummary, readFresh);
+    expect(readFreshCalls).toBe(0);
+    expect(store.getState().removalRescan?.status).toBe("rescanning");
+
+    releaseStart();
+    await rescanPromise;
+    expect(store.getState().removalRescan?.scanId).toBe(
+      "scan-fresh-after-delete",
+    );
+
+    // Still ignore stale scan even after scanId is set!
+    await store.getState().handleObservedRemovalScanResult(oldSummary, readFresh);
+    expect(readFreshCalls).toBe(0);
+
+    // Exact fresh scan finishes -> measures ONCE!
+    const freshSummary = {
+      ...oldSummary,
+      scanId: "scan-fresh-after-delete",
+    };
+    await store
+      .getState()
+      .handleObservedRemovalScanResult(freshSummary, readFresh);
+    expect(readFreshCalls).toBe(1);
+    expect(store.getState().removalRescan?.status).toBe("completed");
+    expect(store.getState().removalRescan?.freeBytesBefore).toBe(20_000_000_000);
+    expect(store.getState().removalRescan?.freeBytesAfter).toBe(20_524_288_000);
+    expect(store.getState().removalRescan?.freeSpaceDeltaBytes).toBe(524_288_000);
+
+    // Duplicate delivery of fresh scan does NOT re-measure!
+    await store
+      .getState()
+      .handleObservedRemovalScanResult(freshSummary, readFresh);
+    expect(readFreshCalls).toBe(1);
   });
 });

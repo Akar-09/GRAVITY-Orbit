@@ -1,37 +1,50 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::{c_void, OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::mem::zeroed;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
+use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
     ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
     ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND,
-    ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
-    MAX_PATH,
+    ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, E_NOINTERFACE, FILETIME, HANDLE,
+    INVALID_HANDLE_VALUE, MAX_PATH, S_OK,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, FindClose,
     FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
     GetCompressedFileSizeW, GetDriveTypeW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, QueryDosDeviceW,
     SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE,
 };
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
+};
 use windows_sys::Win32::UI::Shell::{
-    ILCreateFromPathW, ILFree, SHBrowseForFolderW, SHGetPathFromIDListW,
-    SHOpenFolderAndSelectItems, ShellExecuteW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
-    BROWSEINFOW,
+    ILCreateFromPathW, ILFree, SHBrowseForFolderW, SHCreateItemFromParsingName,
+    SHGetPathFromIDListW, SHOpenFolderAndSelectItems, SHQueryRecycleBinW, ShellExecuteW,
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND,
+    COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_PATH_TOO_LONG,
+    COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, COPYENGINE_E_RECYCLE_UNKNOWN_ERROR,
+    COPYENGINE_E_USER_CANCELLED, FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NORECURSEREPARSE, FOF_SILENT,
+    FOF_WANTNUKEWARNING, SHQUERYRBINFO, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -40,7 +53,8 @@ use crate::domain::drive::normalize_volume_guid;
 use crate::domain::scan::align_to_cluster_bytes;
 use crate::platform::cleanup_fs::{
     CleanupChildEntry, CleanupFsError, CleanupFsOps, CleanupNodeProbe, ResolvedCanonicalPaths,
-    VerifiedMoveEntryKind, VerifiedMoveOutcome, VerifiedMoveTarget, VerifiedRegularFileTarget,
+    VerifiedDirectoryTarget, VerifiedMoveEntryKind, VerifiedMoveOutcome, VerifiedMoveTarget,
+    VerifiedRecycleTarget, VerifiedRegularFileTarget,
 };
 use crate::platform::windows_fs::{
     is_cloud_container_reparse_tag, is_name_surrogate_reparse_tag, to_extended_wide_path,
@@ -321,25 +335,49 @@ impl WindowsCleanupFs {
         // Probe with `WIN32_FILE_READ_DATA | WIN32_FILE_READ_ATTRIBUTES` and `dwShareMode = 0`
         // (called only for non-cloud, non-reparse regular files) so NTFS invokes `IoCheckShareAccess`
         // and flags ANY file open in another process — even handles opened with permissive `FILE_SHARE_*`!
-        // SAFETY: Opens and immediately closes handle without reading file bytes.
-        let excl_handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                WIN32_FILE_READ_DATA | WIN32_FILE_READ_ATTRIBUTES,
-                0,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                null_mut(),
-            )
-        };
-        if excl_handle == INVALID_HANDLE_VALUE || excl_handle.is_null() {
-            let code = unsafe { GetLastError() };
-            let in_use = matches!(code, ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION);
-            return (file_id, links, in_use);
+        //
+        // Serialize concurrent in-process probes with `EXCLUSIVE_SHARE_PROBE_LOCK` (held only across
+        // the instant open+close, never across sleeps) so parallel live-safety batches and manual
+        // removal inspections never flag each other as "open in another program". Retry briefly on
+        // `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` outside the lock so transient antivirus
+        // or shell teardown handles clear without weakening detection of genuinely open files.
+        static EXCLUSIVE_SHARE_PROBE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let lock = EXCLUSIVE_SHARE_PROBE_LOCK.get_or_init(|| Mutex::new(()));
+        for next_delay_ms in [Some(25u64), Some(50), Some(75), None] {
+            let probe_result = {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: Opens and immediately closes handle without reading file bytes.
+                let excl_handle = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        WIN32_FILE_READ_DATA | WIN32_FILE_READ_ATTRIBUTES,
+                        0,
+                        null(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_OPEN_REPARSE_POINT,
+                        null_mut(),
+                    )
+                };
+                if excl_handle != INVALID_HANDLE_VALUE && !excl_handle.is_null() {
+                    let _g_excl = HandleGuard(excl_handle);
+                    Ok(())
+                } else {
+                    Err(unsafe { GetLastError() })
+                }
+            };
+            match probe_result {
+                Ok(()) => return (file_id, links, false),
+                Err(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => {
+                    if let Some(delay_ms) = next_delay_ms {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    } else {
+                        return (file_id, links, true);
+                    }
+                }
+                Err(_) => return (file_id, links, false),
+            }
         }
-        let _g_excl = HandleGuard(excl_handle);
-        (file_id, links, false)
+        (file_id, links, true)
     }
 
     fn query_final_dos_path_by_handle(
@@ -743,11 +781,7 @@ impl CleanupFsOps for WindowsCleanupFs {
     fn probe_delete_permission(&self, path: &Path) -> Result<(), CleanupFsError> {
         let _err_mode = ThreadErrorModeGuard::suppress_critical_dialogs();
         let (attrs, reparse_tag, _, _, _) = inspect_find_single(path)?;
-        if (attrs & FILE_ATTR_DIRECTORY) != 0 {
-            return Err(CleanupFsError::ProtectedOrUnsafe(
-                "Directories cannot be permanently deleted as regular files.".into(),
-            ));
-        }
+        let is_dir = (attrs & FILE_ATTR_DIRECTORY) != 0;
         if is_disallowed_reparse(attrs, reparse_tag) || (attrs & FILE_ATTR_REPARSE_POINT) != 0 {
             return Err(CleanupFsError::ReparsePointDetected(
                 path.display().to_string(),
@@ -755,12 +789,12 @@ impl CleanupFsOps for WindowsCleanupFs {
         }
         if (attrs & CLOUD_RECALL_MASK) != 0 {
             return Err(CleanupFsError::ProtectedOrUnsafe(
-                "Cloud-recall placeholder files cannot be permanently deleted offline.".into(),
+                "Cloud-recall placeholder items cannot be removed offline.".into(),
             ));
         }
         if (attrs & FILE_ATTR_SYSTEM) != 0 {
             return Err(CleanupFsError::ProtectedOrUnsafe(
-                "Protected Windows system-attribute file.".into(),
+                "Protected Windows system-attribute item.".into(),
             ));
         }
         if (attrs & FILE_ATTR_READONLY) != 0 {
@@ -771,10 +805,16 @@ impl CleanupFsOps for WindowsCleanupFs {
         }
 
         let wide = to_extended_wide_path(path, false);
+        let open_flags = FILE_FLAG_OPEN_REPARSE_POINT
+            | if is_dir {
+                FILE_FLAG_BACKUP_SEMANTICS
+            } else {
+                0
+            };
         // SAFETY: Requests `WIN32_DELETE_ACCESS | WIN32_FILE_READ_ATTRIBUTES` with full sharing
         // (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) and `FILE_FLAG_OPEN_REPARSE_POINT`
-        // so Windows runs `SeAccessCheck` against the current user's token without modifying the file
-        // and without reading data streams. The handle is closed immediately by `HandleGuard`.
+        // (plus `FILE_FLAG_BACKUP_SEMANTICS` for directories) so Windows runs `SeAccessCheck` against
+        // the current user's token without modifying the entry. The handle is closed immediately.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -782,7 +822,7 @@ impl CleanupFsOps for WindowsCleanupFs {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 null(),
                 OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
+                open_flags,
                 null_mut(),
             )
         };
@@ -1549,6 +1589,198 @@ impl CleanupFsOps for WindowsCleanupFs {
         Ok(())
     }
 
+    fn recycle_verified_target(
+        &self,
+        path: &Path,
+        expected: &VerifiedRecycleTarget,
+    ) -> Result<(), CleanupFsError> {
+        let _err_mode = ThreadErrorModeGuard::suppress_critical_dialogs();
+
+        let (expected_vol_id, mount_root) = match expected {
+            VerifiedRecycleTarget::RegularFile(f) => (f.volume_id.as_str(), f.mount_root.as_path()),
+            VerifiedRecycleTarget::Directory(d) => (d.volume_id.as_str(), d.mount_root.as_path()),
+        };
+
+        // 1. Re-verify no reparse ancestors, stable volume match, and canonical containment
+        self.verify_no_reparse_ancestors(path, mount_root)?;
+        let (live_vol_id, live_vol_mount) = self.resolve_volume_for_path(path)?;
+        let (exp_vol_id, exp_vol_mount) = self.resolve_volume_for_path(mount_root)?;
+        if live_vol_id != expected_vol_id
+            || exp_vol_id != expected_vol_id
+            || normalize_win_path_key(&live_vol_mount) != normalize_win_path_key(&exp_vol_mount)
+        {
+            return Err(CleanupFsError::IdentityMismatch(format!(
+                "Volume identity changed before moving to Recycle Bin (expected '{expected_vol_id}', resolved '{live_vol_id}')."
+            )));
+        }
+
+        let canonical = self.resolve_canonical_path_within_mount(path, mount_root)?;
+        let live_probe = self.probe_entry(&canonical.mount_anchored_path, 4096, true)?;
+        if !live_probe.exists {
+            return Err(CleanupFsError::NotFound);
+        }
+        if live_probe.is_reparse || live_probe.is_name_surrogate_reparse {
+            return Err(CleanupFsError::ReparsePointDetected(
+                canonical.mount_anchored_path.display().to_string(),
+            ));
+        }
+        if live_probe.is_system || live_probe.is_cloud_recall {
+            return Err(CleanupFsError::ProtectedOrUnsafe(
+                "System or cloud-placeholder item cannot be moved to the Recycle Bin.".into(),
+            ));
+        }
+        if live_probe.is_readonly {
+            return Err(CleanupFsError::AccessDenied(format!(
+                "'{}' is marked read-only in Windows.",
+                canonical.mount_anchored_path.display()
+            )));
+        }
+
+        let live_target_bytes: u64 = match expected {
+            VerifiedRecycleTarget::RegularFile(exp_file) => {
+                if live_probe.is_dir {
+                    return Err(CleanupFsError::IdentityMismatch(
+                        "Target changed from regular file to directory before Recycle Bin move."
+                            .into(),
+                    ));
+                }
+                if live_probe.is_in_use {
+                    return Err(CleanupFsError::InUse(
+                        canonical.mount_anchored_path.display().to_string(),
+                    ));
+                }
+                if exp_file.require_single_hardlink && live_probe.hardlink_count != 1 {
+                    return Err(CleanupFsError::MultipleHardLinks(live_probe.hardlink_count));
+                }
+                if live_probe.file_id != Some(exp_file.file_id)
+                    || live_probe.logical_bytes != exp_file.logical_bytes
+                    || live_probe.modified_time_100ns != exp_file.modified_time_100ns
+                    || live_probe.creation_time_100ns != exp_file.creation_time_100ns
+                {
+                    return Err(CleanupFsError::IdentityMismatch(
+                        "File identity, size, or timestamps changed before moving to Recycle Bin."
+                            .into(),
+                    ));
+                }
+                live_probe.allocated_bytes.max(live_probe.logical_bytes)
+            }
+            VerifiedRecycleTarget::Directory(exp_dir) => {
+                if !live_probe.is_dir {
+                    return Err(CleanupFsError::IdentityMismatch(
+                        "Target changed from directory to regular file before Recycle Bin move."
+                            .into(),
+                    ));
+                }
+                if live_probe.file_id != Some(exp_dir.root_file_id)
+                    || live_probe.creation_time_100ns != exp_dir.root_creation_time_100ns
+                {
+                    return Err(CleanupFsError::IdentityMismatch(
+                        "Folder identity changed before moving to Recycle Bin.".into(),
+                    ));
+                }
+                // Re-verify immediately before COM invocation that the folder subtree still has
+                // zero junctions, symlinks, mount points, system/read-only/cloud files, or locked files!
+                let (subtree_files, _) = self.reverify_directory_subtree_for_mutation(
+                    &canonical.mount_anchored_path,
+                    mount_root,
+                    25_000,
+                    64,
+                )?;
+                subtree_files
+                    .iter()
+                    .map(|(_, f)| f.logical_bytes)
+                    .fold(0u64, u64::saturating_add)
+            }
+        };
+
+        // 2. Run strict pre-flight Recycle Bin availability/policy/quota check, then invoke Windows
+        //    Shell `IFileOperation` with `FOFX_RECYCLEONDELETE` + `FOF_WANTNUKEWARNING` +
+        //    `PreDeleteItem`/`PostDeleteItem` verifying the `$Recycle.Bin` destination item!
+        recycle_via_windows_ifileoperation(&canonical.mount_anchored_path, live_target_bytes)
+    }
+
+    fn delete_verified_directory_tree(
+        &self,
+        path: &Path,
+        expected: &VerifiedDirectoryTarget,
+    ) -> Result<(), CleanupFsError> {
+        let _err_mode = ThreadErrorModeGuard::suppress_critical_dialogs();
+
+        self.verify_no_reparse_ancestors(path, &expected.mount_root)?;
+        let (live_vol_id, live_vol_mount) = self.resolve_volume_for_path(path)?;
+        let (exp_vol_id, exp_vol_mount) = self.resolve_volume_for_path(&expected.mount_root)?;
+        if live_vol_id != expected.volume_id
+            || exp_vol_id != expected.volume_id
+            || normalize_win_path_key(&live_vol_mount) != normalize_win_path_key(&exp_vol_mount)
+        {
+            return Err(CleanupFsError::IdentityMismatch(format!(
+                "Volume identity changed before folder deletion (expected '{}', resolved '{}').",
+                expected.volume_id, live_vol_id
+            )));
+        }
+
+        let canonical = self.resolve_canonical_path_within_mount(path, &expected.mount_root)?;
+        let root_probe = self.probe_entry(&canonical.mount_anchored_path, 4096, false)?;
+        if !root_probe.exists {
+            return Err(CleanupFsError::NotFound);
+        }
+        if !root_probe.is_dir || root_probe.is_reparse || root_probe.is_name_surrogate_reparse {
+            return Err(CleanupFsError::ReparsePointDetected(
+                canonical.mount_anchored_path.display().to_string(),
+            ));
+        }
+        if root_probe.file_id != Some(expected.root_file_id)
+            || root_probe.creation_time_100ns != expected.root_creation_time_100ns
+        {
+            return Err(CleanupFsError::IdentityMismatch(
+                "Folder identity changed after confirmation.".into(),
+            ));
+        }
+
+        // Full re-verification pass BEFORE mutating a single byte so any newly introduced junction,
+        // locked file, multi-hardlink file, or system file aborts cleanly with zero partial mutation!
+        let (files_to_delete, dirs_bottom_up) = self.reverify_directory_subtree_for_mutation(
+            &canonical.mount_anchored_path,
+            &expected.mount_root,
+            25_000,
+            64,
+        )?;
+
+        // Delete every verified regular file via exclusive handle-bound unlink first
+        for (file_path, file_target) in &files_to_delete {
+            let expected_file = VerifiedRegularFileTarget {
+                volume_id: expected.volume_id.clone(),
+                mount_root: expected.mount_root.clone(),
+                logical_bytes: file_target.logical_bytes,
+                modified_time_100ns: file_target.modified_time_100ns,
+                creation_time_100ns: file_target.creation_time_100ns,
+                file_id: file_target.file_id,
+                require_single_hardlink: true,
+            };
+            self.delete_verified_regular_file(file_path, &expected_file)?;
+        }
+
+        // Delete every verified subdirectory bottom-up (deepest first, ending with target root)
+        // via exclusive non-reparse directory handles!
+        for (dir_path, dir_fid, dir_ctime) in &dirs_bottom_up {
+            self.delete_verified_empty_directory_handle(
+                dir_path,
+                &expected.volume_id,
+                &expected.mount_root,
+                *dir_fid,
+                *dir_ctime,
+            )?;
+        }
+
+        self.delete_verified_empty_directory_handle(
+            &canonical.mount_anchored_path,
+            &expected.volume_id,
+            &expected.mount_root,
+            expected.root_file_id,
+            expected.root_creation_time_100ns,
+        )
+    }
+
     fn pick_folder_dialog(&self, title: &str) -> Option<PathBuf> {
         // SAFETY: Standard Win32 STA COM initialization paired with CoUninitialize and CoTaskMemFree
         // for SHBrowseForFolderW folder selection.
@@ -1658,6 +1890,1157 @@ impl CleanupFsOps for WindowsCleanupFs {
                 ))
             }
         }
+    }
+}
+
+struct SubtreeFileDeleteRecord {
+    logical_bytes: u64,
+    modified_time_100ns: u64,
+    creation_time_100ns: u64,
+    file_id: crate::domain::platform::FileObjectId,
+}
+
+type VerifiedSubtreeMutationPlan = (
+    Vec<(PathBuf, SubtreeFileDeleteRecord)>,
+    Vec<(PathBuf, crate::domain::platform::FileObjectId, u64)>,
+);
+
+impl WindowsCleanupFs {
+    /// Bounded, symlink-safe recursive re-verification immediately prior to folder Recycle Bin
+    /// or permanent directory deletion. Refuses ANY reparse point/junction/symlink/mount point,
+    /// system/read-only/cloud-placeholder item, locked file, or multi-hardlink file.
+    /// Returns `(files_to_delete, subdirs_bottom_up_excluding_root)`.
+    fn reverify_directory_subtree_for_mutation(
+        &self,
+        root_dir: &Path,
+        mount_root: &Path,
+        max_entries: usize,
+        max_depth: usize,
+    ) -> Result<VerifiedSubtreeMutationPlan, CleanupFsError> {
+        let mut files: Vec<(PathBuf, SubtreeFileDeleteRecord)> = Vec::new();
+        let mut subdirs_postorder: Vec<(PathBuf, crate::domain::platform::FileObjectId, u64)> =
+            Vec::new();
+        let mut visited_count = 0usize;
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk(
+            fs_ops: &WindowsCleanupFs,
+            dir: &Path,
+            mount_root: &Path,
+            depth: usize,
+            max_entries: usize,
+            max_depth: usize,
+            visited: &mut usize,
+            files: &mut Vec<(PathBuf, SubtreeFileDeleteRecord)>,
+            subdirs: &mut Vec<(PathBuf, crate::domain::platform::FileObjectId, u64)>,
+        ) -> Result<(), CleanupFsError> {
+            if depth > max_depth {
+                return Err(CleanupFsError::ProtectedOrUnsafe(
+                    "Folder nesting exceeds GRAVITY's bounded verification depth.".into(),
+                ));
+            }
+            let mut children: Vec<CleanupChildEntry> = Vec::new();
+            let mut limit_hit = false;
+            fs_ops.list_dir_entries(dir, &mut |entry| {
+                *visited = visited.saturating_add(1);
+                if *visited > max_entries {
+                    limit_hit = true;
+                    return false;
+                }
+                children.push(entry);
+                true
+            })?;
+            if limit_hit {
+                return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                    "Folder contains more than {max_entries} items; select smaller subfolders so GRAVITY can verify every item safely."
+                )));
+            }
+
+            for child in children {
+                let child_path = dir.join(&child.name);
+                if child.is_reparse || child.is_name_surrogate_reparse {
+                    return Err(CleanupFsError::ReparsePointDetected(format!(
+                        "Folder contains a junction, mount point, or symbolic link ('{}') and cannot be removed.",
+                        child_path.display()
+                    )));
+                }
+                if child.is_system || child.is_cloud_recall {
+                    return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                        "Folder contains a system or cloud-placeholder item ('{}').",
+                        child_path.display()
+                    )));
+                }
+                if child.is_readonly {
+                    return Err(CleanupFsError::AccessDenied(format!(
+                        "Folder contains a read-only item ('{}').",
+                        child_path.display()
+                    )));
+                }
+
+                let probe = fs_ops.probe_entry(&child_path, 4096, !child.is_dir)?;
+                if !probe.exists {
+                    return Err(CleanupFsError::IdentityMismatch(format!(
+                        "Folder contents changed during verification ('{}' vanished).",
+                        child_path.display()
+                    )));
+                }
+                if probe.is_reparse || probe.is_name_surrogate_reparse {
+                    return Err(CleanupFsError::ReparsePointDetected(
+                        child_path.display().to_string(),
+                    ));
+                }
+                if probe.is_system || probe.is_cloud_recall {
+                    return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                        "Folder contains a protected system or cloud-placeholder item ('{}').",
+                        child_path.display()
+                    )));
+                }
+                if probe.is_readonly {
+                    return Err(CleanupFsError::AccessDenied(format!(
+                        "Folder contains a read-only item ('{}').",
+                        child_path.display()
+                    )));
+                }
+                let Some(fid) = probe.file_id else {
+                    return Err(CleanupFsError::IdentityMismatch(format!(
+                        "Could not verify NTFS identity for '{}'.",
+                        child_path.display()
+                    )));
+                };
+
+                if probe.is_dir {
+                    // Verify canonical containment inside mount_root before descending
+                    let _ = fs_ops.resolve_canonical_path_within_mount(&child_path, mount_root)?;
+                    walk(
+                        fs_ops,
+                        &child_path,
+                        mount_root,
+                        depth + 1,
+                        max_entries,
+                        max_depth,
+                        visited,
+                        files,
+                        subdirs,
+                    )?;
+                    subdirs.push((child_path, fid, probe.creation_time_100ns));
+                } else {
+                    if probe.is_in_use {
+                        return Err(CleanupFsError::InUse(child_path.display().to_string()));
+                    }
+                    if probe.hardlink_count != 1 {
+                        return Err(CleanupFsError::MultipleHardLinks(probe.hardlink_count));
+                    }
+                    fs_ops.probe_delete_permission(&child_path)?;
+                    files.push((
+                        child_path,
+                        SubtreeFileDeleteRecord {
+                            logical_bytes: probe.logical_bytes,
+                            modified_time_100ns: probe.modified_time_100ns,
+                            creation_time_100ns: probe.creation_time_100ns,
+                            file_id: fid,
+                        },
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        walk(
+            self,
+            root_dir,
+            mount_root,
+            0,
+            max_entries,
+            max_depth,
+            &mut visited_count,
+            &mut files,
+            &mut subdirs_postorder,
+        )?;
+        Ok((files, subdirs_postorder))
+    }
+
+    fn delete_verified_empty_directory_handle(
+        &self,
+        dir_path: &Path,
+        expected_volume_id: &str,
+        mount_root: &Path,
+        expected_file_id: crate::domain::platform::FileObjectId,
+        expected_ctime: u64,
+    ) -> Result<(), CleanupFsError> {
+        self.verify_no_reparse_ancestors(dir_path, mount_root)?;
+        let (live_vol_id, _) = self.resolve_volume_for_path(dir_path)?;
+        if live_vol_id != expected_volume_id {
+            return Err(CleanupFsError::IdentityMismatch(
+                "Volume identity changed before removing directory.".into(),
+            ));
+        }
+
+        let wide = to_extended_wide_path(dir_path, false);
+        // SAFETY: Opens exclusive non-following directory handle (`dwShareMode = 0`) for identity
+        // verification and handle-bound disposition unlink.
+        let dir_handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                WIN32_DELETE_ACCESS | WIN32_FILE_READ_ATTRIBUTES,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if dir_handle == INVALID_HANDLE_VALUE || dir_handle.is_null() {
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_err(code, dir_path));
+        }
+        let _guard = HandleGuard(dir_handle);
+
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        if unsafe { GetFileInformationByHandle(dir_handle, &mut info) == 0 } {
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_err(code, dir_path));
+        }
+        if (info.dwFileAttributes & FILE_ATTR_DIRECTORY) == 0
+            || (info.dwFileAttributes & FILE_ATTR_REPARSE_POINT) != 0
+            || (info.dwFileAttributes & (FILE_ATTR_SYSTEM | FILE_ATTR_READONLY | CLOUD_RECALL_MASK))
+                != 0
+        {
+            return Err(CleanupFsError::ProtectedOrUnsafe(format!(
+                "Directory '{}' attributes changed or became a reparse point before removal.",
+                dir_path.display()
+            )));
+        }
+
+        let live_idx = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        let live_fid = (u64::from(info.dwVolumeSerialNumber), live_idx);
+        let live_ctime = filetime_to_u64(info.ftCreationTime);
+        if live_fid != expected_file_id || live_ctime != expected_ctime {
+            return Err(CleanupFsError::IdentityMismatch(format!(
+                "Directory '{}' identity changed before removal.",
+                dir_path.display()
+            )));
+        }
+
+        let disp_ex = RawFileDispositionInfoEx {
+            flags: FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS,
+        };
+        let ex_ok = unsafe {
+            SetFileInformationByHandle(
+                dir_handle,
+                FileDispositionInfoEx,
+                (&disp_ex as *const RawFileDispositionInfoEx).cast(),
+                std::mem::size_of::<RawFileDispositionInfoEx>() as u32,
+            ) != 0
+        };
+        if ex_ok {
+            return Ok(());
+        }
+        let ex_err = unsafe { GetLastError() };
+        if !matches!(ex_err, ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) {
+            return Err(map_win32_err(ex_err, dir_path));
+        }
+
+        let disp_basic = RawFileDispositionInfo { delete_file: 1 };
+        let basic_ok = unsafe {
+            SetFileInformationByHandle(
+                dir_handle,
+                FileDispositionInfo,
+                (&disp_basic as *const RawFileDispositionInfo).cast(),
+                std::mem::size_of::<RawFileDispositionInfo>() as u32,
+            ) != 0
+        };
+        if !basic_ok {
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_err(code, dir_path));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Windows Shell `IFileOperation` Recycle Bin (strictly NO silent nuke!)
+// ---------------------------------------------------------------------------
+
+const CLSID_FILE_OPERATION: GUID = GUID {
+    data1: 0x3ad0_5575,
+    data2: 0x8857,
+    data3: 0x4850,
+    data4: [0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09],
+};
+const IID_IFILE_OPERATION: GUID = GUID {
+    data1: 0x947a_ab5f,
+    data2: 0x0a5c,
+    data3: 0x4c13,
+    data4: [0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8],
+};
+const IID_ISHELL_ITEM: GUID = GUID {
+    data1: 0x4382_6d1e,
+    data2: 0xe718,
+    data3: 0x42ee,
+    data4: [0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe],
+};
+const IID_IFILE_OPERATION_PROGRESS_SINK: GUID = GUID {
+    data1: 0x04b0_f1a7,
+    data2: 0x9490,
+    data3: 0x44bc,
+    data4: [0x96, 0xe1, 0x42, 0x96, 0xa3, 0x12, 0x52, 0xe2],
+};
+const IID_IUNKNOWN: GUID = GUID {
+    data1: 0x0000_0000,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+#[repr(C)]
+struct IUnknownVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+#[repr(C)]
+struct IShellItemVtbl {
+    base: IUnknownVtbl,
+    _bind_to_handler: *const c_void,
+    _get_parent: *const c_void,
+    get_display_name: unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> HRESULT,
+}
+
+#[repr(C)]
+struct IFileOperationVtbl {
+    base: IUnknownVtbl,
+    advise: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32) -> HRESULT,
+    unadvise: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    set_operation_flags: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    _set_progress_message: *const c_void,
+    _set_progress_dialog: *const c_void,
+    _set_properties: *const c_void,
+    _set_owner_window: *const c_void,
+    _apply_properties_to_item: *const c_void,
+    _apply_properties_to_items: *const c_void,
+    _rename_item: *const c_void,
+    _rename_items: *const c_void,
+    _move_item: *const c_void,
+    _move_items: *const c_void,
+    _copy_item: *const c_void,
+    _copy_items: *const c_void,
+    delete_item: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT,
+    _delete_items: *const c_void,
+    _new_item: *const c_void,
+    perform_operations: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    get_any_operations_aborted: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+}
+
+#[repr(C)]
+struct IFileOperationProgressSinkVtbl {
+    base: IUnknownVtbl,
+    start_operations: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    finish_operations: unsafe extern "system" fn(*mut c_void, HRESULT) -> HRESULT,
+    pre_rename_item:
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *const u16) -> HRESULT,
+    post_rename_item: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *const u16,
+        HRESULT,
+        *mut c_void,
+    ) -> HRESULT,
+    pre_move_item: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *mut c_void,
+        *const u16,
+    ) -> HRESULT,
+    post_move_item: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *mut c_void,
+        *const u16,
+        HRESULT,
+        *mut c_void,
+    ) -> HRESULT,
+    pre_copy_item: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *mut c_void,
+        *const u16,
+    ) -> HRESULT,
+    post_copy_item: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *mut c_void,
+        *const u16,
+        HRESULT,
+        *mut c_void,
+    ) -> HRESULT,
+    pre_delete_item: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> HRESULT,
+    post_delete_item:
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, HRESULT, *mut c_void) -> HRESULT,
+    pre_new_item: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *const u16) -> HRESULT,
+    post_new_item: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *const u16,
+        *const u16,
+        u32,
+        HRESULT,
+        *mut c_void,
+    ) -> HRESULT,
+    update_progress: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT,
+    reset_timer: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    pause_timer: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    resume_timer: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct RecycleOnlyProgressSink {
+    vtbl: *const IFileOperationProgressSinkVtbl,
+    ref_count: AtomicU32,
+    expected_drive_prefix_lower: String,
+    pre_delete_called: bool,
+    post_delete_called: bool,
+    aborted_non_recycle: bool,
+    saw_recycled_item: bool,
+    verified_recycled_path: Option<PathBuf>,
+    last_delete_hr: HRESULT,
+}
+
+unsafe extern "system" fn sink_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() || riid.is_null() {
+        return E_NOINTERFACE;
+    }
+    let iid = unsafe { &*riid };
+    if guid_eq(iid, &IID_IUNKNOWN) || guid_eq(iid, &IID_IFILE_OPERATION_PROGRESS_SINK) {
+        unsafe {
+            *ppv = this;
+            sink_add_ref(this);
+        }
+        S_OK
+    } else {
+        unsafe {
+            *ppv = null_mut();
+        }
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn sink_add_ref(this: *mut c_void) -> u32 {
+    let sink = unsafe { &*(this as *const RecycleOnlyProgressSink) };
+    sink.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn sink_release(this: *mut c_void) -> u32 {
+    let sink = unsafe { &*(this as *const RecycleOnlyProgressSink) };
+    sink.ref_count
+        .fetch_sub(1, Ordering::AcqRel)
+        .saturating_sub(1)
+}
+
+unsafe extern "system" fn sink_noop_0(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+unsafe extern "system" fn sink_noop_1(_this: *mut c_void, _a: HRESULT) -> HRESULT {
+    S_OK
+}
+unsafe extern "system" fn sink_noop_2(_this: *mut c_void, _a: u32, _b: u32) -> HRESULT {
+    S_OK
+}
+unsafe extern "system" fn sink_noop_rename(
+    _this: *mut c_void,
+    _f: u32,
+    _i: *mut c_void,
+    _n: *const u16,
+) -> HRESULT {
+    S_OK
+}
+unsafe extern "system" fn sink_noop_post_rename(
+    _this: *mut c_void,
+    _f: u32,
+    _i: *mut c_void,
+    _n: *const u16,
+    _hr: HRESULT,
+    _new_i: *mut c_void,
+) -> HRESULT {
+    S_OK
+}
+unsafe extern "system" fn sink_noop_move(
+    _this: *mut c_void,
+    _f: u32,
+    _i: *mut c_void,
+    _d: *mut c_void,
+    _n: *const u16,
+) -> HRESULT {
+    S_OK
+}
+unsafe extern "system" fn sink_noop_post_move(
+    _this: *mut c_void,
+    _f: u32,
+    _i: *mut c_void,
+    _d: *mut c_void,
+    _n: *const u16,
+    _hr: HRESULT,
+    _new_i: *mut c_void,
+) -> HRESULT {
+    S_OK
+}
+unsafe extern "system" fn sink_noop_post_new(
+    _this: *mut c_void,
+    _f: u32,
+    _d: *mut c_void,
+    _n: *const u16,
+    _t: *const u16,
+    _a: u32,
+    _hr: HRESULT,
+    _new_i: *mut c_void,
+) -> HRESULT {
+    S_OK
+}
+
+/// Verifies that a filesystem path returned by `IShellItem::GetDisplayName(SIGDN_FILESYSPATH)`
+/// in `PostDeleteItem` is genuinely inside `$Recycle.Bin` on the expected drive.
+fn is_verified_recycle_bin_destination_path(
+    recycled_path: &Path,
+    expected_drive_prefix_lower: &str,
+) -> bool {
+    let raw = recycled_path.to_string_lossy();
+    let clean = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if expected_drive_prefix_lower.len() < 3 || !clean.starts_with(expected_drive_prefix_lower) {
+        return false;
+    }
+    let after_drive = &clean[expected_drive_prefix_lower.len()..];
+    // Recycled payload paths have the form `X:\$Recycle.Bin\<SID>\$Rxxxxxx...`
+    if let Some(rest) = after_drive.strip_prefix("$recycle.bin\\") {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        let first = parts.next();
+        let second = parts.next();
+        first.is_some() && second.is_some()
+    } else {
+        false
+    }
+}
+
+/// Strictly refuses any deletion where Windows Shell does not advertise
+/// `TSF_DELETE_RECYCLE_IF_POSSIBLE` (`0x80`), guaranteeing zero silent permanent deletion fallback!
+unsafe extern "system" fn sink_pre_delete_item(
+    this: *mut c_void,
+    dw_flags: u32,
+    _psi_item: *mut c_void,
+) -> HRESULT {
+    let sink = unsafe { &mut *(this as *mut RecycleOnlyProgressSink) };
+    sink.pre_delete_called = true;
+    if (dw_flags & (TSF_DELETE_RECYCLE_IF_POSSIBLE as u32)) == 0 {
+        sink.aborted_non_recycle = true;
+        return COPYENGINE_E_RECYCLE_FORCE_NUKE;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn sink_post_delete_item(
+    this: *mut c_void,
+    _dw_flags: u32,
+    _psi_item: *mut c_void,
+    hr_delete: HRESULT,
+    psi_newly_created: *mut c_void,
+) -> HRESULT {
+    let sink = unsafe { &mut *(this as *mut RecycleOnlyProgressSink) };
+    sink.post_delete_called = true;
+    sink.last_delete_hr = hr_delete;
+    if hr_delete >= 0 && !psi_newly_created.is_null() {
+        let mut raw_name: *mut u16 = null_mut();
+        // SAFETY: `psi_newly_created` is a valid `IShellItem` passed by `IFileOperation`;
+        // slot 5 is `IShellItem::GetDisplayName`. Any allocated wide string is freed via `CoTaskMemFree`.
+        let name_hr = unsafe {
+            let item_vtbl = *(psi_newly_created as *const *const IShellItemVtbl);
+            ((*item_vtbl).get_display_name)(psi_newly_created, SIGDN_FILESYSPATH, &mut raw_name)
+        };
+        if name_hr >= 0 && !raw_name.is_null() {
+            let mut len = 0usize;
+            while len < 32_768 && unsafe { *raw_name.add(len) } != 0 {
+                len += 1;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(raw_name, len) };
+            let decoded = OsString::from_wide(slice);
+            unsafe {
+                CoTaskMemFree(raw_name.cast());
+            }
+            let recycled = PathBuf::from(decoded);
+            if is_verified_recycle_bin_destination_path(
+                &recycled,
+                &sink.expected_drive_prefix_lower,
+            ) && fs::symlink_metadata(&recycled).is_ok()
+            {
+                sink.saw_recycled_item = true;
+                sink.verified_recycled_path = Some(recycled);
+            }
+        }
+    }
+    S_OK
+}
+
+static RECYCLE_SINK_VTBL: IFileOperationProgressSinkVtbl = IFileOperationProgressSinkVtbl {
+    base: IUnknownVtbl {
+        query_interface: sink_query_interface,
+        add_ref: sink_add_ref,
+        release: sink_release,
+    },
+    start_operations: sink_noop_0,
+    finish_operations: sink_noop_1,
+    pre_rename_item: sink_noop_rename,
+    post_rename_item: sink_noop_post_rename,
+    pre_move_item: sink_noop_move,
+    post_move_item: sink_noop_post_move,
+    pre_copy_item: sink_noop_move,
+    post_copy_item: sink_noop_post_move,
+    pre_delete_item: sink_pre_delete_item,
+    post_delete_item: sink_post_delete_item,
+    pre_new_item: sink_noop_rename,
+    post_new_item: sink_noop_post_new,
+    update_progress: sink_noop_2,
+    reset_timer: sink_noop_0,
+    pause_timer: sink_noop_0,
+    resume_timer: sink_noop_0,
+};
+
+struct ComReleaseGuard(*mut c_void);
+
+impl Drop for ComReleaseGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a live COM interface pointer whose first word is an `IUnknownVtbl`.
+            unsafe {
+                let vtbl = *(self.0 as *const *const IUnknownVtbl);
+                ((*vtbl).release)(self.0);
+            }
+        }
+    }
+}
+
+fn describe_recycle_bin_hresult(hr: HRESULT, aborted_non_recycle: bool) -> String {
+    if aborted_non_recycle || hr == COPYENGINE_E_RECYCLE_FORCE_NUKE {
+        return "Windows Recycle Bin is disabled or unavailable on this drive, so GRAVITY left the item untouched instead of permanently deleting it. You can choose Delete permanently separately if you want to remove it without the Recycle Bin.".into();
+    }
+    if hr == COPYENGINE_E_RECYCLE_SIZE_TOO_BIG {
+        return "Item exceeds the maximum Windows Recycle Bin size configured for this drive, so GRAVITY left it untouched. You can choose Delete permanently separately or adjust Recycle Bin size in Windows.".into();
+    }
+    if hr == COPYENGINE_E_RECYCLE_BIN_NOT_FOUND {
+        return "Windows Recycle Bin is not available on this drive (for example, removable, subst, or non-Recycle-Bin storage), so GRAVITY left the item untouched. You can choose Delete permanently separately.".into();
+    }
+    if hr == COPYENGINE_E_RECYCLE_PATH_TOO_LONG {
+        return "Path is too long for the Windows Recycle Bin, so GRAVITY left the item untouched. You can choose Delete permanently separately.".into();
+    }
+    if hr == COPYENGINE_E_RECYCLE_UNKNOWN_ERROR || hr == COPYENGINE_E_USER_CANCELLED {
+        return "Windows could not move this item to the Recycle Bin, so GRAVITY left it untouched. You can choose Delete permanently separately.".into();
+    }
+    format!(
+        "Windows Recycle Bin refused the item (HRESULT 0x{:08X}), so GRAVITY left it untouched.",
+        hr as u32
+    )
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Valid HKEY opened with `RegOpenKeyExW`.
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn read_reg_dword_readonly(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
+    let subkey_w = to_wide_null(OsStr::new(subkey));
+    let mut hkey: HKEY = null_mut();
+    // SAFETY: Read-only registry open with NUL-terminated UTF-16 subkey.
+    let open_rc = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if open_rc != 0 || hkey.is_null() {
+        return None;
+    }
+    let _guard = RegKeyGuard(hkey);
+    let val_w = to_wide_null(OsStr::new(value_name));
+    let mut reg_type: u32 = 0;
+    let mut data: u32 = 0;
+    let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: Queries a 4-byte REG_DWORD into `data`.
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            (&mut data as *mut u32).cast::<u8>(),
+            &mut data_len,
+        )
+    };
+    if rc == 0 && reg_type == REG_DWORD && data_len == 4 {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+/// Extracts lowercase `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}` from `\\?\Volume{...}\`.
+fn extract_volume_guid_braced(volume_guid_path: &str) -> Option<String> {
+    let start = volume_guid_path.find('{')?;
+    let end = volume_guid_path[start..].find('}')? + start;
+    let guid = volume_guid_path[start..=end].to_ascii_lowercase();
+    if guid.len() == 38 {
+        Some(guid)
+    } else {
+        None
+    }
+}
+
+/// Reads per-volume Recycle Bin settings (`NukeOnDelete`, `MaxCapacity` in MiB) from
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{<GUID>}`.
+fn read_volume_bitbucket_settings(volume_guid_braced: &str) -> (Option<u32>, Option<u32>) {
+    let base = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume";
+    let direct = format!(r"{base}\{volume_guid_braced}");
+    let nuke = read_reg_dword_readonly(HKEY_CURRENT_USER, &direct, "NukeOnDelete");
+    let cap = read_reg_dword_readonly(HKEY_CURRENT_USER, &direct, "MaxCapacity");
+    if nuke.is_some() || cap.is_some() {
+        return (nuke, cap);
+    }
+
+    // Fallback case-insensitive subkey match in case Windows stored uppercase hex GUIDs.
+    let base_w = to_wide_null(OsStr::new(base));
+    let mut hbase: HKEY = null_mut();
+    let open_rc =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, base_w.as_ptr(), 0, KEY_READ, &mut hbase) };
+    if open_rc != 0 || hbase.is_null() {
+        return (None, None);
+    }
+    let _guard = RegKeyGuard(hbase);
+    let target_lower = volume_guid_braced.to_ascii_lowercase();
+    for idx in 0..64u32 {
+        let mut name_buf = [0u16; 128];
+        let mut name_len: u32 = name_buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                hbase,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if rc != 0 {
+            break;
+        }
+        let sub = OsString::from_wide(&name_buf[..name_len as usize])
+            .to_string_lossy()
+            .into_owned();
+        if sub.to_ascii_lowercase() == target_lower {
+            let full = format!(r"{base}\{sub}");
+            return (
+                read_reg_dword_readonly(HKEY_CURRENT_USER, &full, "NukeOnDelete"),
+                read_reg_dword_readonly(HKEY_CURRENT_USER, &full, "MaxCapacity"),
+            );
+        }
+    }
+    (None, None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecycleBinPreflightSnapshot {
+    drive_type: u32,
+    is_subst_drive: bool,
+    path_utf16_len: usize,
+    policy_no_recycle_files: bool,
+    policy_nuke_on_delete: bool,
+    volume_nuke_on_delete: Option<u32>,
+    volume_max_capacity_mib: Option<u32>,
+    sh_query_succeeded: bool,
+    target_bytes: u64,
+}
+
+/// Pure, fail-closed pre-flight policy gate evaluated BEFORE invoking Windows `IFileOperation`.
+/// Rejects drives, policies, or sizes where Windows would refuse recycling or risk permanent deletion.
+fn evaluate_recycle_bin_preflight_policy(
+    snap: &RecycleBinPreflightSnapshot,
+) -> Result<(), CleanupFsError> {
+    const DRIVE_FIXED: u32 = 3;
+    const MAX_RECYCLE_PATH_UTF16: usize = 248;
+
+    if snap.is_subst_drive {
+        return Err(CleanupFsError::RecycleBinUnavailable(
+            "Windows Recycle Bin is not available on virtual/subst drives, so GRAVITY left the item untouched. You can choose Delete permanently separately.".into(),
+        ));
+    }
+    if snap.drive_type != DRIVE_FIXED {
+        return Err(CleanupFsError::RecycleBinUnavailable(
+            "Windows Recycle Bin is only supported on local fixed drives, so GRAVITY left the item untouched. You can choose Delete permanently separately.".into(),
+        ));
+    }
+    if snap.path_utf16_len >= MAX_RECYCLE_PATH_UTF16 {
+        return Err(CleanupFsError::RecycleBinUnavailable(
+            "Path is too long for the Windows Recycle Bin, so GRAVITY left the item untouched. You can choose Delete permanently separately.".into(),
+        ));
+    }
+    if snap.policy_no_recycle_files || snap.policy_nuke_on_delete {
+        return Err(CleanupFsError::RecycleBinUnavailable(
+            "Windows Explorer policy disables the Recycle Bin on this PC, so GRAVITY left the item untouched instead of permanently deleting it. You can choose Delete permanently separately.".into(),
+        ));
+    }
+    if snap.volume_nuke_on_delete == Some(1) {
+        return Err(CleanupFsError::RecycleBinUnavailable(
+            "Windows Recycle Bin is configured to bypass the Recycle Bin on this drive ('Remove files immediately'), so GRAVITY left the item untouched. You can choose Delete permanently separately.".into(),
+        ));
+    }
+    if let Some(max_mib) = snap.volume_max_capacity_mib {
+        let max_bytes = u64::from(max_mib).saturating_mul(1024 * 1024);
+        if max_mib == 0 || snap.target_bytes >= max_bytes {
+            return Err(CleanupFsError::RecycleBinUnavailable(
+                "Item exceeds the maximum Windows Recycle Bin capacity configured for this drive, so GRAVITY left it untouched instead of permanently deleting it. You can choose Delete permanently separately or increase Recycle Bin capacity in Windows.".into(),
+            ));
+        }
+    }
+    if !snap.sh_query_succeeded {
+        return Err(CleanupFsError::RecycleBinUnavailable(
+            "Windows Recycle Bin could not be verified as available on this drive, so GRAVITY left the item untouched. You can choose Delete permanently separately.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn preflight_verify_recycle_bin_available(
+    clean_path: &str,
+    target_bytes: u64,
+) -> Result<String, CleanupFsError> {
+    let bytes = clean_path.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return Err(CleanupFsError::RecycleBinUnavailable(
+            "Windows Recycle Bin requires a local drive-letter path, so GRAVITY left the item untouched.".into(),
+        ));
+    }
+    let drive_letter = (bytes[0] as char).to_ascii_uppercase();
+    let drive_root = format!("{drive_letter}:\\");
+    let drive_device = format!("{drive_letter}:");
+    let drive_root_w = to_wide_null(OsStr::new(&drive_root));
+    let drive_device_w = to_wide_null(OsStr::new(&drive_device));
+
+    // SAFETY: `drive_root_w` is NUL-terminated `"X:\\\0"`.
+    let drive_type = unsafe { GetDriveTypeW(drive_root_w.as_ptr()) };
+
+    let mut dos_buf = [0u16; 1024];
+    // SAFETY: Queries DOS device target for `"X:"` into `dos_buf`.
+    let dos_len = unsafe {
+        QueryDosDeviceW(
+            drive_device_w.as_ptr(),
+            dos_buf.as_mut_ptr(),
+            dos_buf.len() as u32,
+        )
+    };
+    let is_subst_drive = if dos_len > 0 {
+        decode_wide_nul(&dos_buf)
+            .to_string_lossy()
+            .starts_with(r"\??\")
+    } else {
+        false
+    };
+
+    let explorer_policy_key = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
+    let policy_no_recycle_files =
+        read_reg_dword_readonly(HKEY_CURRENT_USER, explorer_policy_key, "NoRecycleFiles")
+            == Some(1)
+            || read_reg_dword_readonly(HKEY_LOCAL_MACHINE, explorer_policy_key, "NoRecycleFiles")
+                == Some(1);
+    let policy_nuke_on_delete =
+        read_reg_dword_readonly(HKEY_CURRENT_USER, explorer_policy_key, "NukeOnDelete") == Some(1)
+            || read_reg_dword_readonly(HKEY_LOCAL_MACHINE, explorer_policy_key, "NukeOnDelete")
+                == Some(1);
+
+    let mut vol_guid_buf = [0u16; 128];
+    let (volume_nuke_on_delete, volume_max_capacity_mib) = unsafe {
+        if GetVolumeNameForVolumeMountPointW(
+            drive_root_w.as_ptr(),
+            vol_guid_buf.as_mut_ptr(),
+            vol_guid_buf.len() as u32,
+        ) != 0
+        {
+            let vol_str = decode_wide_nul(&vol_guid_buf)
+                .to_string_lossy()
+                .into_owned();
+            if let Some(braced) = extract_volume_guid_braced(&vol_str) {
+                read_volume_bitbucket_settings(&braced)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
+    };
+
+    let mut rb_info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    // SAFETY: `rb_info.cbSize` is initialized and `drive_root_w` is NUL-terminated.
+    let sh_query_succeeded =
+        unsafe { SHQueryRecycleBinW(drive_root_w.as_ptr(), &mut rb_info) >= 0 };
+
+    let snap = RecycleBinPreflightSnapshot {
+        drive_type,
+        is_subst_drive,
+        path_utf16_len: clean_path.encode_utf16().count(),
+        policy_no_recycle_files,
+        policy_nuke_on_delete,
+        volume_nuke_on_delete,
+        volume_max_capacity_mib,
+        sh_query_succeeded,
+        target_bytes,
+    };
+    evaluate_recycle_bin_preflight_policy(&snap)?;
+    Ok(drive_root.to_ascii_lowercase())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecycleOperationObservation {
+    clean_path: String,
+    pre_delete_called: bool,
+    post_delete_called: bool,
+    aborted_non_recycle: bool,
+    effective_hr: HRESULT,
+    any_aborted: bool,
+    saw_recycled_item: bool,
+    verified_recycled_path_exists_in_bin: bool,
+    source_still_exists: bool,
+}
+
+/// Pure post-operation verification gate: Recycle Bin removal succeeds ONLY when Windows positively
+/// confirmed both `PreDeleteItem` (with `TSF_DELETE_RECYCLE_IF_POSSIBLE`) and `PostDeleteItem`
+/// returning a verified destination item physically present in `$Recycle.Bin`, AND the source path
+/// is no longer present. Never reports unverified removal as Recycle Bin success!
+fn verify_recycle_operation_outcome(
+    obs: &RecycleOperationObservation,
+) -> Result<(), CleanupFsError> {
+    if obs.aborted_non_recycle
+        || matches!(
+            obs.effective_hr,
+            COPYENGINE_E_RECYCLE_UNKNOWN_ERROR
+                | COPYENGINE_E_RECYCLE_FORCE_NUKE
+                | COPYENGINE_E_RECYCLE_SIZE_TOO_BIG
+                | COPYENGINE_E_RECYCLE_PATH_TOO_LONG
+                | COPYENGINE_E_RECYCLE_BIN_NOT_FOUND
+        )
+    {
+        return Err(CleanupFsError::RecycleBinUnavailable(
+            describe_recycle_bin_hresult(obs.effective_hr, obs.aborted_non_recycle),
+        ));
+    }
+
+    if obs.effective_hr < 0 || obs.any_aborted {
+        let u_hr = obs.effective_hr as u32;
+        if u_hr == 0x8007_0005 {
+            return Err(CleanupFsError::AccessDenied(obs.clean_path.clone()));
+        }
+        if u_hr == 0x8007_0020 || u_hr == 0x8007_0021 {
+            return Err(CleanupFsError::InUse(obs.clean_path.clone()));
+        }
+        return Err(CleanupFsError::RecycleBinUnavailable(
+            describe_recycle_bin_hresult(obs.effective_hr, obs.aborted_non_recycle),
+        ));
+    }
+
+    let positively_verified_in_bin = obs.pre_delete_called
+        && obs.post_delete_called
+        && obs.saw_recycled_item
+        && obs.verified_recycled_path_exists_in_bin;
+
+    if !positively_verified_in_bin {
+        if obs.source_still_exists {
+            return Err(CleanupFsError::RecycleBinUnavailable(
+                "Windows did not move this item into the Recycle Bin; item remains untouched."
+                    .into(),
+            ));
+        }
+        // Fail closed: NEVER report `Ok(())` when the source vanished without positive `$Recycle.Bin` proof!
+        return Err(CleanupFsError::Io(
+            "Recycle Bin move could not be verified: Windows did not return a confirmed item inside $Recycle.Bin."
+                .into(),
+        ));
+    }
+
+    if obs.source_still_exists {
+        return Err(CleanupFsError::RecycleBinUnavailable(
+            "Item is still present at its original path after Recycle Bin request; GRAVITY did not mark it recycled."
+                .into(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn recycle_via_windows_ifileoperation(
+    canonical_path: &Path,
+    target_bytes: u64,
+) -> Result<(), CleanupFsError> {
+    let raw = canonical_path.to_string_lossy();
+    let clean = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    if clean.is_empty() || clean.chars().any(char::is_control) {
+        return Err(CleanupFsError::ProtectedOrUnsafe(
+            "Invalid local path for Windows Recycle Bin.".into(),
+        ));
+    }
+
+    // 1. Pre-flight Recycle Bin availability, policy (`NoRecycleFiles` / `NukeOnDelete`),
+    //    `subst`/drive-type, path length, `MaxCapacity`, and `SHQueryRecycleBinW` verification.
+    let expected_drive_prefix_lower = preflight_verify_recycle_bin_available(&clean, target_bytes)?;
+
+    // SAFETY: STA COM initialization paired with `CoUninitialize`; all COM pointers are released via
+    // `ComReleaseGuard` before `CoUninitialize`, and `sink` stays pinned on the stack while advised.
+    unsafe {
+        let init_hr = CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let should_uninit = init_hr == 0 || init_hr == 1;
+
+        let result = (|| -> Result<(), CleanupFsError> {
+            let mut file_op_ptr: *mut c_void = null_mut();
+            let create_hr = CoCreateInstance(
+                &CLSID_FILE_OPERATION,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IFILE_OPERATION,
+                &mut file_op_ptr,
+            );
+            if create_hr < 0 || file_op_ptr.is_null() {
+                return Err(CleanupFsError::RecycleBinUnavailable(format!(
+                    "Windows Shell File Operation service is unavailable (HRESULT 0x{:08X}).",
+                    create_hr as u32
+                )));
+            }
+            let _op_guard = ComReleaseGuard(file_op_ptr);
+            let op_vtbl = *(file_op_ptr as *const *const IFileOperationVtbl);
+
+            let path_w = to_wide_null(OsStr::new(&clean));
+            let mut item_ptr: *mut c_void = null_mut();
+            let item_hr = SHCreateItemFromParsingName(
+                path_w.as_ptr(),
+                null_mut(),
+                &IID_ISHELL_ITEM,
+                &mut item_ptr,
+            );
+            if item_hr < 0 || item_ptr.is_null() {
+                return Err(CleanupFsError::RecycleBinUnavailable(format!(
+                    "Windows Shell could not resolve '{}' for the Recycle Bin (HRESULT 0x{:08X}).",
+                    clean, item_hr as u32
+                )));
+            }
+            let _item_guard = ComReleaseGuard(item_ptr);
+
+            // Include `FOF_WANTNUKEWARNING` alongside `FOFX_RECYCLEONDELETE` + `FOF_ALLOWUNDO`
+            // so `FOF_NOCONFIRMATION` can NEVER silently auto-confirm a permanent deletion fallback
+            // if Windows Shell ever attempts one despite pre-flight checks and `PreDeleteItem`.
+            let flags = FOFX_RECYCLEONDELETE
+                | FOF_ALLOWUNDO
+                | FOF_SILENT
+                | FOF_NOERRORUI
+                | FOF_NOCONFIRMATION
+                | FOF_WANTNUKEWARNING
+                | FOF_NORECURSEREPARSE
+                | FOFX_EARLYFAILURE
+                | FOFX_ADDUNDORECORD;
+            let flags_hr = ((*op_vtbl).set_operation_flags)(file_op_ptr, flags);
+            if flags_hr < 0 {
+                return Err(CleanupFsError::RecycleBinUnavailable(format!(
+                    "Could not configure Windows Recycle Bin flags (HRESULT 0x{:08X}).",
+                    flags_hr as u32
+                )));
+            }
+
+            let mut sink = RecycleOnlyProgressSink {
+                vtbl: &RECYCLE_SINK_VTBL,
+                ref_count: AtomicU32::new(1),
+                expected_drive_prefix_lower,
+                pre_delete_called: false,
+                post_delete_called: false,
+                aborted_non_recycle: false,
+                saw_recycled_item: false,
+                verified_recycled_path: None,
+                last_delete_hr: S_OK,
+            };
+            let sink_ptr = (&mut sink as *mut RecycleOnlyProgressSink).cast::<c_void>();
+            let mut cookie: u32 = 0;
+            let advise_hr = ((*op_vtbl).advise)(file_op_ptr, sink_ptr, &mut cookie);
+            if advise_hr < 0 {
+                return Err(CleanupFsError::RecycleBinUnavailable(format!(
+                    "Could not attach Recycle Bin safety monitor (HRESULT 0x{:08X}).",
+                    advise_hr as u32
+                )));
+            }
+
+            let queue_hr = ((*op_vtbl).delete_item)(file_op_ptr, item_ptr, null_mut());
+            let perf_hr = if queue_hr >= 0 {
+                ((*op_vtbl).perform_operations)(file_op_ptr)
+            } else {
+                queue_hr
+            };
+            let mut any_aborted: i32 = 0;
+            let _ = ((*op_vtbl).get_any_operations_aborted)(file_op_ptr, &mut any_aborted);
+            let _ = ((*op_vtbl).unadvise)(file_op_ptr, cookie);
+
+            let effective_hr = if sink.last_delete_hr < 0 {
+                sink.last_delete_hr
+            } else {
+                perf_hr
+            };
+
+            let verified_recycled_path_exists_in_bin = sink
+                .verified_recycled_path
+                .as_deref()
+                .is_some_and(|p| fs::symlink_metadata(p).is_ok());
+
+            let obs = RecycleOperationObservation {
+                clean_path: clean.clone(),
+                pre_delete_called: sink.pre_delete_called,
+                post_delete_called: sink.post_delete_called,
+                aborted_non_recycle: sink.aborted_non_recycle,
+                effective_hr,
+                any_aborted: any_aborted != 0,
+                saw_recycled_item: sink.saw_recycled_item,
+                verified_recycled_path_exists_in_bin,
+                source_still_exists: Path::new(&clean).exists(),
+            };
+            verify_recycle_operation_outcome(&obs)
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
     }
 }
 
@@ -1903,5 +3286,205 @@ mod tests {
         fs_ops.cleanup_empty_quarantine_slot(&slot);
         assert!(!manifest.exists());
         assert!(!slot.exists());
+    }
+
+    #[test]
+    fn concurrent_exclusive_probes_do_not_self_collide_while_open_file_stays_in_use() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = Arc::new(dir.path().join("probe_race_target.bin"));
+        fs::write(&*target, b"gravity-probe-test-bytes").expect("write target");
+
+        let false_in_use = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let path = Arc::clone(&target);
+            let counter = Arc::clone(&false_in_use);
+            handles.push(std::thread::spawn(move || {
+                let fs_ops = WindowsCleanupFs::default();
+                for _ in 0..40 {
+                    let probe = fs_ops.probe_entry(&path, 4096, true).expect("probe");
+                    assert!(probe.exists);
+                    if probe.is_in_use {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+        assert_eq!(
+            false_in_use.load(Ordering::Relaxed),
+            0,
+            "concurrent in-process exclusive probes must not report each other as in use"
+        );
+
+        // A file genuinely held open (even with shared read) MUST still be reported as in use.
+        let held = fs::File::open(&*target).expect("open read handle");
+        let fs_ops = WindowsCleanupFs::default();
+        let locked_probe = fs_ops.probe_entry(&target, 4096, true).expect("probe open");
+        assert!(
+            locked_probe.is_in_use,
+            "genuinely open file must still be flagged as in use"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn recycle_bin_preflight_and_post_verification_never_allow_silent_permanent_delete() {
+        let base_ok = RecycleBinPreflightSnapshot {
+            drive_type: 3, // DRIVE_FIXED
+            is_subst_drive: false,
+            path_utf16_len: 42,
+            policy_no_recycle_files: false,
+            policy_nuke_on_delete: false,
+            volume_nuke_on_delete: Some(0),
+            volume_max_capacity_mib: Some(4096),
+            sh_query_succeeded: true,
+            target_bytes: 16 * 1024 * 1024,
+        };
+        assert!(evaluate_recycle_bin_preflight_policy(&base_ok).is_ok());
+
+        // 1. Pre-flight rejects subst, non-fixed, policy disable, per-volume NukeOnDelete,
+        //    MaxCapacity overflow, long paths, and failed SHQueryRecycleBin BEFORE IFileOperation!
+        let mut s = base_ok.clone();
+        s.is_subst_drive = true;
+        assert!(matches!(
+            evaluate_recycle_bin_preflight_policy(&s),
+            Err(CleanupFsError::RecycleBinUnavailable(_))
+        ));
+
+        let mut s = base_ok.clone();
+        s.drive_type = 2; // DRIVE_REMOVABLE
+        assert!(matches!(
+            evaluate_recycle_bin_preflight_policy(&s),
+            Err(CleanupFsError::RecycleBinUnavailable(_))
+        ));
+
+        let mut s = base_ok.clone();
+        s.policy_no_recycle_files = true;
+        assert!(matches!(
+            evaluate_recycle_bin_preflight_policy(&s),
+            Err(CleanupFsError::RecycleBinUnavailable(_))
+        ));
+
+        let mut s = base_ok.clone();
+        s.policy_nuke_on_delete = true;
+        assert!(matches!(
+            evaluate_recycle_bin_preflight_policy(&s),
+            Err(CleanupFsError::RecycleBinUnavailable(_))
+        ));
+
+        let mut s = base_ok.clone();
+        s.volume_nuke_on_delete = Some(1);
+        assert!(matches!(
+            evaluate_recycle_bin_preflight_policy(&s),
+            Err(CleanupFsError::RecycleBinUnavailable(_))
+        ));
+
+        let mut s = base_ok.clone();
+        s.volume_max_capacity_mib = Some(10);
+        s.target_bytes = 10 * 1024 * 1024;
+        assert!(matches!(
+            evaluate_recycle_bin_preflight_policy(&s),
+            Err(CleanupFsError::RecycleBinUnavailable(_))
+        ));
+
+        let mut s = base_ok.clone();
+        s.path_utf16_len = 250;
+        assert!(matches!(
+            evaluate_recycle_bin_preflight_policy(&s),
+            Err(CleanupFsError::RecycleBinUnavailable(_))
+        ));
+
+        let mut s = base_ok.clone();
+        s.sh_query_succeeded = false;
+        assert!(matches!(
+            evaluate_recycle_bin_preflight_policy(&s),
+            Err(CleanupFsError::RecycleBinUnavailable(_))
+        ));
+
+        // 2. Destination path validation strictly requires `<drive>:\$Recycle.Bin\<sid>\<entry>`
+        assert!(is_verified_recycle_bin_destination_path(
+            Path::new(r"C:\$Recycle.Bin\S-1-5-21-1000-2000-3000-1001\$R123456.bin"),
+            r"c:\"
+        ));
+        assert!(!is_verified_recycle_bin_destination_path(
+            Path::new(r"D:\$Recycle.Bin\S-1-5-21-1000-2000-3000-1001\$R123456.bin"),
+            r"c:\"
+        ));
+        assert!(!is_verified_recycle_bin_destination_path(
+            Path::new(r"C:\Temp\not_recycle_bin.bin"),
+            r"c:\"
+        ));
+        assert!(!is_verified_recycle_bin_destination_path(
+            Path::new(r"C:\$Recycle.Bin\S-1-5-21-1000-2000-3000-1001"),
+            r"c:\"
+        ));
+
+        // 3. Post-operation verification requires positive proof of arrival in `$Recycle.Bin`
+        //    AND disappearance from source; an unverified disappearance NEVER returns `Ok(())`!
+        let verified_ok = RecycleOperationObservation {
+            clean_path: r"C:\Users\Alex\Downloads\sample.bin".into(),
+            pre_delete_called: true,
+            post_delete_called: true,
+            aborted_non_recycle: false,
+            effective_hr: S_OK,
+            any_aborted: false,
+            saw_recycled_item: true,
+            verified_recycled_path_exists_in_bin: true,
+            source_still_exists: false,
+        };
+        assert!(verify_recycle_operation_outcome(&verified_ok).is_ok());
+
+        // Regression for previous `&& source.exists()` bug: if source vanished WITHOUT a
+        // verified `$Recycle.Bin` item, we MUST return an error and NEVER report Recycle Bin success!
+        let mut unverified_vanished = verified_ok.clone();
+        unverified_vanished.saw_recycled_item = false;
+        unverified_vanished.verified_recycled_path_exists_in_bin = false;
+        unverified_vanished.source_still_exists = false;
+        assert!(matches!(
+            verify_recycle_operation_outcome(&unverified_vanished),
+            Err(CleanupFsError::Io(_))
+        ));
+
+        // If source still exists without Recycle Bin item -> RecycleBinUnavailable
+        let mut untouched = verified_ok.clone();
+        untouched.saw_recycled_item = false;
+        untouched.verified_recycled_path_exists_in_bin = false;
+        untouched.source_still_exists = true;
+        assert!(matches!(
+            verify_recycle_operation_outcome(&untouched),
+            Err(CleanupFsError::RecycleBinUnavailable(_))
+        ));
+
+        // If `PreDeleteItem` aborted non-recycle -> RecycleBinUnavailable
+        let mut aborted = verified_ok.clone();
+        aborted.aborted_non_recycle = true;
+        assert!(matches!(
+            verify_recycle_operation_outcome(&aborted),
+            Err(CleanupFsError::RecycleBinUnavailable(_))
+        ));
+
+        // If recycled item does not exist on disk in `$Recycle.Bin` -> fail closed
+        let mut missing_bin_item = verified_ok.clone();
+        missing_bin_item.verified_recycled_path_exists_in_bin = false;
+        assert!(verify_recycle_operation_outcome(&missing_bin_item).is_err());
+
+        // If source still exists despite sink callback -> fail closed
+        let mut still_present = verified_ok.clone();
+        still_present.source_still_exists = true;
+        assert!(matches!(
+            verify_recycle_operation_outcome(&still_present),
+            Err(CleanupFsError::RecycleBinUnavailable(_))
+        ));
+
+        // If PreDeleteItem or PostDeleteItem never fired -> fail closed
+        let mut no_callbacks = verified_ok.clone();
+        no_callbacks.pre_delete_called = false;
+        assert!(verify_recycle_operation_outcome(&no_callbacks).is_err());
     }
 }

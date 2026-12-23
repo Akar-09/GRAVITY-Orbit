@@ -22,7 +22,7 @@ pub async fn get_app_info(state: State<'_, AppState>) -> AppResult<AppInfo> {
             app_name: "GRAVITY — Intelligent Storage Detective".to_string(),
             tagline: "Every gigabyte has a story.".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            phase: "v1.3.0 — GRAVITY Orbit (Cross-Platform)".to_string(),
+            phase: "v1.4.0 — GRAVITY Orbit (Cross-Platform & Direct Drive Management)".to_string(),
             database_path: app.db.path().display().to_string(),
             log_directory: app.logger.log_dir().display().to_string(),
             schema_version,

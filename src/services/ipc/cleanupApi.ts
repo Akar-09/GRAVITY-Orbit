@@ -7,6 +7,7 @@ import type {
   CleanupOverviewSnapshot,
   CleanupPreviewSummary,
   ManualDeleteInspectionSummary,
+  ManualRemovalMode,
   PermanentDeleteReport,
   RestoreItemResponse,
   RestoreResolutionStrategy,
@@ -74,6 +75,7 @@ export interface CleanupService {
   inspectManualDeleteTargets(
     volumeId: string,
     paths: readonly string[],
+    removalMode?: ManualRemovalMode,
   ): Promise<ManualDeleteInspectionSummary>;
   executeManualDelete(sessionId: string): Promise<PermanentDeleteReport>;
   revokeManualDeleteSessions?(params?: {
@@ -192,12 +194,13 @@ export const tauriCleanupApi: CleanupService = {
       paths: [...paths],
     }),
 
-  inspectManualDeleteTargets: (volumeId, paths) =>
+  inspectManualDeleteTargets: (volumeId, paths, removalMode) =>
     invokeCommand<ManualDeleteInspectionSummary>(
       "inspect_manual_delete_targets",
       {
         volumeId,
         paths: [...paths],
+        removalMode: removalMode ?? "recycle_bin",
       },
     ),
 

@@ -18,6 +18,7 @@ export interface PlatformUiProfile {
   readonly supportsVerifiedManualDelete: boolean;
   readonly supportsVerifiedCleanupDelete: boolean;
   readonly supportsVerifiedQuarantine: boolean;
+  readonly supportsWindowsAppUninstall: boolean;
   readonly supportsSystemTray: boolean;
   readonly supportsSecureAiKeyStore: boolean;
   readonly destructiveReadOnlyReason: string | null;
@@ -72,6 +73,7 @@ export function resolvePlatformCapabilities(
     supportsVerifiedManualDelete: isWindows,
     supportsVerifiedCleanupDelete: isWindows,
     supportsVerifiedQuarantine: isWindows,
+    supportsWindowsAppUninstall: isWindows,
     supportsReadOnlyCleanupInspection: true,
     supportsSystemTray: true,
     supportsSecureAiKeyStore: true,
@@ -133,6 +135,8 @@ export function resolvePlatformProfile(
     supportsVerifiedManualDelete: caps.supportsVerifiedManualDelete,
     supportsVerifiedCleanupDelete: caps.supportsVerifiedCleanupDelete,
     supportsVerifiedQuarantine: caps.supportsVerifiedQuarantine,
+    supportsWindowsAppUninstall:
+      caps.supportsWindowsAppUninstall ?? osFamily === "windows",
     supportsSystemTray: caps.supportsSystemTray,
     supportsSecureAiKeyStore: caps.supportsSecureAiKeyStore,
     destructiveReadOnlyReason: caps.destructiveReadOnlyReason,

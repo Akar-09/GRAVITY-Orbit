@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::apps::AppUninstallCoordinator;
 use crate::cleanup::CleanupCoordinator;
 use crate::db::Database;
 use crate::logging::BoundedLogger;
@@ -15,6 +16,7 @@ pub struct AppState {
     pub scanner: Arc<ScanCoordinator>,
     pub monitor: Arc<MonitorCoordinator>,
     pub cleanup: Arc<CleanupCoordinator>,
+    pub apps: Arc<AppUninstallCoordinator>,
     pub summary: Arc<SummaryCoordinator>,
     pub instance_guard: Arc<dyn SingleInstanceHandle>,
     pub logger: Arc<BoundedLogger>,
@@ -28,6 +30,7 @@ impl AppState {
         scanner: Arc<ScanCoordinator>,
         monitor: Arc<MonitorCoordinator>,
         cleanup: Arc<CleanupCoordinator>,
+        apps: Arc<AppUninstallCoordinator>,
         summary: Arc<SummaryCoordinator>,
         instance_guard: Arc<dyn SingleInstanceHandle>,
         logger: Arc<BoundedLogger>,
@@ -38,6 +41,7 @@ impl AppState {
             scanner,
             monitor,
             cleanup,
+            apps,
             summary,
             instance_guard,
             logger,

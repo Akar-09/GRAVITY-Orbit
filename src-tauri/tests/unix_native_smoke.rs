@@ -4,10 +4,11 @@ use std::fs;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use gravity_lib::apps::AppUninstallCoordinator;
 use gravity_lib::cleanup::{CleanupCoordinator, CleanupCoordinatorDeps};
 use gravity_lib::db::{scans_repo, snapshots_repo, trees_repo, volumes_repo, Database};
 use gravity_lib::detective::compare_snapshot_trees;
-use gravity_lib::domain::cleanup::CleanupConfirmationOperation;
+use gravity_lib::domain::cleanup::{CleanupConfirmationOperation, ManualRemovalMode};
 use gravity_lib::domain::detective::{SnapshotCaptureMode, SnapshotSaveOutcome};
 use gravity_lib::domain::drive::{DriveType, StableIdKind, VolumeInfo, VolumeStatus};
 use gravity_lib::domain::error::AppResult;
@@ -24,7 +25,8 @@ use gravity_lib::platform::LinuxDriveProvider;
 #[cfg(target_os = "macos")]
 use gravity_lib::platform::MacosDriveProvider;
 use gravity_lib::platform::{
-    CleanupFsOps, DriveProvider, FsEntryReader, UnixCleanupFs, UnixFsEntryReader,
+    CleanupFsOps, DriveProvider, FsEntryReader, SafetyEnvironmentSnapshot, StaticSafetyEnvProvider,
+    UnixCleanupFs, UnixFsEntryReader, UnsupportedInstalledAppProvider,
 };
 use gravity_lib::scanner::tree_index::ScanTreeIndex;
 use gravity_lib::scanner::worker::{execute_volume_scan, ScanJobConfig};
@@ -350,7 +352,7 @@ fn native_unix_end_to_end_scan_cancel_drilldown_restart_diff_and_fail_closed_cle
         "Videos folder must be attributed as top growth contributor"
     );
 
-    // 4. Verify platform capabilities & CleanupCoordinator fail closed on Linux/macOS!
+    // 4. Verify platform capabilities, CleanupCoordinator, and AppUninstallCoordinator fail closed on Linux/macOS!
     let caps = PlatformCapabilities::for_host(
         HostOsFamily::current(),
         std::env::consts::ARCH,
@@ -360,6 +362,7 @@ fn native_unix_end_to_end_scan_cancel_drilldown_restart_diff_and_fail_closed_cle
     assert!(!caps.supports_verified_manual_delete);
     assert!(!caps.supports_verified_cleanup_delete);
     assert!(!caps.supports_verified_quarantine);
+    assert!(!caps.supports_windows_app_uninstall);
     assert!(caps.supports_read_only_cleanup_inspection);
 
     let logger = Arc::new(BoundedLogger::new(app_data_dir.join("logs")).expect("logger"));
@@ -369,10 +372,10 @@ fn native_unix_end_to_end_scan_cancel_drilldown_restart_diff_and_fail_closed_cle
         drives: Arc::clone(&drives),
         fs_reader,
         fs_ops,
-        scanner,
+        scanner: Arc::clone(&scanner),
         instance_guard: Arc::new(NoopSingleInstanceHandle),
-        app_local_data_dir: app_data_dir,
-        logger,
+        app_local_data_dir: app_data_dir.clone(),
+        logger: Arc::clone(&logger),
     });
 
     assert!(cleanup
@@ -382,7 +385,40 @@ fn native_unix_end_to_end_scan_cancel_drilldown_restart_diff_and_fail_closed_cle
             &["c1".into()],
         )
         .is_err());
+    assert!(cleanup
+        .inspect_manual_removal_targets(
+            &vol_id,
+            &[video_a.to_string_lossy().into_owned()],
+            ManualRemovalMode::RecycleBin,
+        )
+        .is_err());
+    assert!(cleanup
+        .inspect_manual_removal_targets(
+            &vol_id,
+            &[video_a.to_string_lossy().into_owned()],
+            ManualRemovalMode::PermanentDelete,
+        )
+        .is_err());
     assert!(cleanup.execute_manual_delete("fake-session").is_err());
+
+    let apps = AppUninstallCoordinator::new(
+        Arc::new(UnsupportedInstalledAppProvider),
+        Arc::clone(&drives),
+        scanner,
+        Arc::clone(&db_reopened),
+        Arc::new(StaticSafetyEnvProvider::new(
+            SafetyEnvironmentSnapshot::default(),
+        )),
+        app_data_dir,
+        logger,
+    );
+    let catalog = apps
+        .list_installed_apps()
+        .expect("unsupported catalog returns empty supported=false");
+    assert!(!catalog.supported);
+    assert!(catalog.entries.is_empty());
+    assert!(apps.start_uninstall_handoff("app:test:fake").is_err());
+
     assert!(
         video_a.exists() && video_b.exists() && doc_a.exists(),
         "all fixture files must remain untouched in fail-closed read-only mode"

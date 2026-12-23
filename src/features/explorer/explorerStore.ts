@@ -68,7 +68,10 @@ function createInitialView(
 
 type FetchMergeMode = "replace" | "append" | "prepend";
 
-export type ExplorerBrowseMode = "folders" | "largest_files";
+export type ExplorerBrowseMode =
+  | "folders"
+  | "largest_files"
+  | "apps_and_games";
 
 export interface LargestFilesView {
   readonly scanId: string;

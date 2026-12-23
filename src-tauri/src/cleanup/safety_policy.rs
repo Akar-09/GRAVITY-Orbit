@@ -9,8 +9,8 @@ use crate::cleanup::preview::{
     verified_stale_modified_age_secs, HighConfidenceTempVerdict, TempLocationKind,
 };
 use crate::domain::cleanup::{
-    FileSafetyClass, FileSafetyInspectionItem, FileSafetyReasonCode, ManualDeleteBlockReason,
-    DEFAULT_TEMP_STALE_HOURS,
+    CleanupEntryKind, FileSafetyClass, FileSafetyInspectionItem, FileSafetyReasonCode,
+    ManualDeleteBlockReason, DEFAULT_TEMP_STALE_HOURS,
 };
 use crate::domain::explorer::{ScannedFileGroup, ScannedSafetyHint};
 use crate::domain::platform::{
@@ -20,9 +20,16 @@ use crate::domain::platform::{
 use crate::platform::{CleanupFsError, CleanupFsOps, CleanupNodeProbe, SafetyEnvironmentSnapshot};
 
 pub const MAX_SAFETY_BATCH_PATHS: usize = 250;
+pub const MAX_FOLDER_BROWSE_VERIFY_ENTRIES: usize = 4_000;
+pub const MAX_FOLDER_EXEC_VERIFY_ENTRIES: usize = 25_000;
+const MAX_FOLDER_VERIFY_DEPTH: usize = 64;
 
-pub const READ_ONLY_DETAIL_HEADLINE: &str = "This file can't be deleted in GRAVITY.";
+pub const READ_ONLY_DETAIL_HEADLINE: &str = "This item can't be removed in GRAVITY.";
 pub const ELIGIBLE_USER_DETAIL_HEADLINE: &str = "Ordinary user file — manual selection only.";
+pub const ELIGIBLE_FOLDER_DETAIL_HEADLINE: &str =
+    "Verified personal folder — Recycle Bin default, permanent deletion optional.";
+pub const ELIGIBLE_STANDALONE_APP_DETAIL_HEADLINE: &str =
+    "Verified standalone/portable app folder — Recycle Bin default, permanent deletion optional.";
 pub const ELIGIBLE_TEMP_DETAIL_HEADLINE: &str =
     "Recognized temporary file — eligible after confirmation.";
 
@@ -44,6 +51,9 @@ pub struct SafetyPolicyContext<'a> {
     pub env: &'a SafetyEnvironmentSnapshot,
     /// Explicitly verified personal data directories registered by the current user (e.g. on secondary volumes).
     pub verified_personal_roots: &'a [PathBuf],
+    /// Verified installation directories of registered Windows applications and managed games.
+    /// Kept out of raw file/folder deletion so users uninstall them through their verified uninstaller.
+    pub registered_app_install_dirs: &'a [PathBuf],
     /// Optional per-test overrides when testing synthetic user profiles on a mock mount root.
     pub current_user_profile_override: Option<&'a Path>,
     pub system_temp_override: Option<&'a Path>,
@@ -168,11 +178,15 @@ pub struct DetectedGameInfo {
 
 #[derive(Debug, Clone)]
 pub struct VerifiedLiveFileIdentity {
+    pub entry_kind: CleanupEntryKind,
     pub canonical_mount_path: PathBuf,
     pub canonical_host_path: PathBuf,
     pub file_id: FileObjectId,
     pub logical_bytes: u64,
     pub allocated_bytes: u64,
+    pub item_count: u64,
+    pub files_count: u64,
+    pub dirs_count: u64,
     pub modified_time_100ns: u64,
     pub creation_time_100ns: u64,
     pub hardlink_count: u32,
@@ -1169,6 +1183,28 @@ fn match_structural_protection(
                 os_family,
                 "Operating system and runtime protected directory cannot be modified in GRAVITY.",
             ));
+        }
+    }
+    for app_dir in ctx.registered_app_install_dirs {
+        let akey = ctx.norm_key(app_dir);
+        if !akey.is_empty()
+            && akey != mount_key
+            && root_applies_to_mount(&akey, &mount_key)
+            && is_same_or_descendant_key(&path_key, &akey)
+        {
+            return Some(ProtectedMatch {
+                reason_code: FileSafetyReasonCode::InstalledApplicationOrRuntime,
+                badge_label: "Protected • Installed app".into(),
+                detail_reason:
+                    "Registered application install folder is kept out of raw file deletion in GRAVITY."
+                        .into(),
+                uninstall_guidance: Some(
+                    "Use Uninstall in GRAVITY to run this app's verified official uninstaller."
+                        .into(),
+                ),
+                installed_game: None,
+                launcher_label: None,
+            });
         }
     }
 
@@ -2284,13 +2320,20 @@ fn build_blocked_verdict(
     launcher_label: Option<String>,
     probe: Option<&CleanupNodeProbe>,
 ) -> LiveFileSafetyVerdict {
+    let entry_kind = if probe.is_some_and(|p| p.is_dir) {
+        CleanupEntryKind::Directory
+    } else {
+        CleanupEntryKind::File
+    };
     LiveFileSafetyVerdict {
         item: FileSafetyInspectionItem {
             requested_path: requested_path.to_string(),
             normalized_path_key,
             canonical_path,
+            entry_kind,
             safety_class,
             reason_code,
+            can_recycle: false,
             can_manual_delete: false,
             can_auto_cleanup: false,
             can_quarantine: false,
@@ -2310,14 +2353,28 @@ fn build_blocked_verdict(
     }
 }
 
-/// Authoritative live file-safety evaluation executed during row/batch inspection AND again
-/// immediately before any permanent deletion or Quarantine move.
+/// Authoritative live file-only safety evaluation (blocks directories; preserved for legacy callers).
 pub fn evaluate_live_file_safety(
     raw_path: &str,
     ctx: &SafetyPolicyContext<'_>,
     fs_ops: &dyn CleanupFsOps,
     cluster_bytes: u64,
     now_utc: DateTime<Utc>,
+) -> LiveFileSafetyVerdict {
+    evaluate_live_entry_safety(raw_path, ctx, fs_ops, cluster_bytes, now_utc, false, 0)
+}
+
+/// Authoritative live safety evaluation for BOTH regular files and eligible personal/standalone
+/// folders. Executed during Storage Explorer inspection AND again immediately before Move to
+/// Recycle Bin, permanent deletion, or Quarantine.
+pub fn evaluate_live_entry_safety(
+    raw_path: &str,
+    ctx: &SafetyPolicyContext<'_>,
+    fs_ops: &dyn CleanupFsOps,
+    cluster_bytes: u64,
+    now_utc: DateTime<Utc>,
+    allow_directories: bool,
+    max_folder_entries: usize,
 ) -> LiveFileSafetyVerdict {
     let os_family = ctx.os_family();
     let verified_destructive = matches!(os_family, HostOsFamily::Windows);
@@ -2693,18 +2750,31 @@ pub fn evaluate_live_file_safety(
     }
 
     if probe.is_dir {
-        return build_blocked_verdict(
+        if !allow_directories {
+            return build_blocked_verdict(
+                trimmed,
+                norm_key,
+                Some(canonical_str),
+                FileSafetyClass::Protected,
+                FileSafetyReasonCode::DirectoryNotAllowed,
+                "Protected • Folder",
+                "Folders cannot be permanently deleted on this route in GRAVITY.",
+                None,
+                None,
+                None,
+                Some(&probe),
+            );
+        }
+        return evaluate_live_directory_safety(
             trimmed,
             norm_key,
-            Some(canonical_str),
-            FileSafetyClass::Protected,
-            FileSafetyReasonCode::DirectoryNotAllowed,
-            "Protected • Folder",
-            "Folders cannot be permanently deleted in GRAVITY.",
-            None,
-            None,
-            None,
-            Some(&probe),
+            canonical,
+            canonical_str,
+            &probe,
+            ctx,
+            fs_ops,
+            cluster_bytes,
+            max_folder_entries,
         );
     }
 
@@ -3093,11 +3163,15 @@ pub fn evaluate_live_file_safety(
         match classify_documented_disposable_temp_file(&leaf_name, loc_kind, "Temp", age_secs) {
             HighConfidenceTempVerdict::Eligible { short_reason, .. } => {
                 let verified = VerifiedLiveFileIdentity {
+                    entry_kind: CleanupEntryKind::File,
                     canonical_mount_path: canonical.mount_anchored_path,
                     canonical_host_path: canonical.host_final_path,
                     file_id: verified_fid,
                     logical_bytes: probe.logical_bytes,
                     allocated_bytes: probe.allocated_bytes,
+                    item_count: 1,
+                    files_count: 1,
+                    dirs_count: 0,
                     modified_time_100ns: probe.modified_time_100ns,
                     creation_time_100ns: probe.creation_time_100ns,
                     hardlink_count: 1,
@@ -3122,8 +3196,10 @@ pub fn evaluate_live_file_safety(
                         requested_path: trimmed.to_string(),
                         normalized_path_key: norm_key,
                         canonical_path: Some(canonical_str),
+                        entry_kind: CleanupEntryKind::File,
                         safety_class: FileSafetyClass::RecognizedTemporaryFile,
                         reason_code: FileSafetyReasonCode::DocumentedTempRule,
+                        can_recycle: verified_destructive,
                         can_manual_delete: verified_destructive,
                         can_auto_cleanup: verified_destructive,
                         can_quarantine: verified_destructive,
@@ -3245,11 +3321,15 @@ pub fn evaluate_live_file_safety(
 
     // 10. Verified ordinary user file inside an approved personal folder!
     let verified = VerifiedLiveFileIdentity {
+        entry_kind: CleanupEntryKind::File,
         canonical_mount_path: canonical.mount_anchored_path,
         canonical_host_path: canonical.host_final_path,
         file_id: verified_fid,
         logical_bytes: probe.logical_bytes,
         allocated_bytes: probe.allocated_bytes,
+        item_count: 1,
+        files_count: 1,
+        dirs_count: 0,
         modified_time_100ns: probe.modified_time_100ns,
         creation_time_100ns: probe.creation_time_100ns,
         hardlink_count: 1,
@@ -3284,8 +3364,10 @@ pub fn evaluate_live_file_safety(
             requested_path: trimmed.to_string(),
             normalized_path_key: norm_key,
             canonical_path: Some(canonical_str),
+            entry_kind: CleanupEntryKind::File,
             safety_class: FileSafetyClass::OrdinaryEligibleUserFile,
             reason_code: FileSafetyReasonCode::ApprovedUserLocation,
+            can_recycle: verified_destructive,
             can_manual_delete: verified_destructive,
             can_auto_cleanup: false,
             can_quarantine: false,
@@ -3297,6 +3379,851 @@ pub fn evaluate_live_file_safety(
             launcher_label: None,
             allocated_bytes: probe.allocated_bytes,
             logical_bytes: probe.logical_bytes,
+            hardlink_count: 1,
+            is_in_use: false,
+            is_readonly: false,
+        },
+        verified_identity: if verified_destructive {
+            Some(verified)
+        } else {
+            None
+        },
+    }
+}
+
+/// Checks whether a candidate folder path is an ancestor of (or identical to) any protected root,
+/// registered app/game install directory, user profile root, or Known Personal Folder root itself
+/// (e.g. users may delete `Downloads\OldProject`, never `Downloads` itself or `C:\Users\Alice`).
+fn directory_is_ancestor_of_protected_or_known_root(
+    dir_key: &str,
+    mount_key: &str,
+    ctx: &SafetyPolicyContext<'_>,
+) -> Option<&'static str> {
+    // 1. GRAVITY data / vault / install roots
+    for gdir in [
+        Some(ctx.app_local_data_dir),
+        Some(ctx.active_quarantine_root),
+        Some(ctx.default_quarantine_root),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(ctx.env.gravity_install_dirs.iter().map(PathBuf::as_path))
+    {
+        let gkey = ctx.norm_key(gdir);
+        if root_applies_to_mount(&gkey, mount_key) && is_same_or_descendant_key(&gkey, dir_key) {
+            return Some(
+                "Folder contains GRAVITY's own application files, database, or Quarantine Vault.",
+            );
+        }
+    }
+
+    // 2. OS / System / Program Files / ProgramData / extra protected roots
+    for sys_dir in [
+        ctx.env.windows_dir.as_deref(),
+        ctx.env.system_dir.as_deref(),
+        ctx.env.system_x86_dir.as_deref(),
+        ctx.env.program_data_dir.as_deref(),
+        ctx.env.users_root_dir.as_deref(),
+        ctx.env.public_profile_dir.as_deref(),
+        ctx.env.current_user_profile_dir.as_deref(),
+        ctx.env.current_user_local_appdata_dir.as_deref(),
+        ctx.env.current_user_roaming_appdata_dir.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(ctx.env.program_files_dirs.iter().map(PathBuf::as_path))
+    .chain(ctx.env.extra_protected_dirs.iter().map(PathBuf::as_path))
+    {
+        let skey = ctx.norm_key(sys_dir);
+        if !skey.is_empty()
+            && skey != mount_key
+            && root_applies_to_mount(&skey, mount_key)
+            && is_same_or_descendant_key(&skey, dir_key)
+        {
+            return Some(
+                "Folder contains a Windows operating system, program, or user-profile root directory.",
+            );
+        }
+    }
+
+    // 3. Any verified registered app or managed game installation folder on this volume
+    for app_dir in ctx.registered_app_install_dirs {
+        let akey = ctx.norm_key(app_dir);
+        if !akey.is_empty()
+            && akey != mount_key
+            && root_applies_to_mount(&akey, mount_key)
+            && is_same_or_descendant_key(&akey, dir_key)
+        {
+            return Some(
+                "Folder contains a registered application or managed game installation. Use Uninstall in GRAVITY instead.",
+            );
+        }
+    }
+
+    // 4. Never allow deleting a Known Personal Folder root itself (`Desktop`, `Documents`, `Downloads`, etc.)
+    for known_root in ctx.effective_approved_personal_roots() {
+        let kkey = ctx.norm_key(&known_root);
+        if !kkey.is_empty()
+            && kkey != mount_key
+            && root_applies_to_mount(&kkey, mount_key)
+            && (dir_key == kkey || is_same_or_descendant_key(&kkey, dir_key))
+        {
+            return Some(
+                "Personal folder roots (such as Desktop, Documents, or Downloads) cannot be deleted as a whole; select subfolders or files inside them instead.",
+            );
+        }
+    }
+
+    None
+}
+
+fn is_disallowed_subtree_marker_name(lower_name: &str, is_dir: bool) -> Option<&'static str> {
+    if is_dir {
+        if matches!(
+            lower_name,
+            ".egstore"
+                | "__installer"
+                | "windows"
+                | "system32"
+                | "syswow64"
+                | "winsxs"
+                | "efi"
+                | "boot"
+                | "recovery"
+                | "$recycle.bin"
+                | "system volume information"
+        ) {
+            return Some("Folder contains a protected system, boot, or managed game subdirectory.");
+        }
+        return None;
+    }
+
+    if PAGING_AND_KERNEL_FILES.contains(&lower_name)
+        || is_registry_hive_leaf(lower_name)
+        || lower_name.ends_with(".sys")
+        || lower_name.ends_with(".efi")
+        || lower_name.ends_with(".cat")
+        || lower_name.ends_with(".inf")
+    {
+        return Some("Folder contains a Windows driver, boot, paging, or registry file.");
+    }
+    if matches!(
+        lower_name,
+        "microsoftgame.config"
+            | "gamelaunchhelper.exe"
+            | ".build.info"
+            | "unityplayer.dll"
+            | "unitycrashhandler64.exe"
+            | "steam_appid.txt"
+            | "steam_api64.dll"
+            | "steam_api.dll"
+            | "goggame.dll"
+            | ".itch.toml"
+            | "appxmanifest.xml"
+            | "unins000.exe"
+            | "unins000.dat"
+            | "uninstall.exe"
+            | "uninst.exe"
+            | "uninstaller.exe"
+            | "app.asar"
+    ) {
+        return Some(
+            "Folder contains an installed application or managed game marker. Use Uninstall in GRAVITY instead.",
+        );
+    }
+    None
+}
+
+struct VerifiedSubtreeSummary {
+    total_logical_bytes: u64,
+    total_allocated_bytes: u64,
+    item_count: u64,
+    files_count: u64,
+    dirs_count: u64,
+    has_direct_portable_exe: bool,
+}
+
+enum SubtreeSafetyOutcome {
+    Clean(VerifiedSubtreeSummary),
+    Blocked {
+        safety_class: FileSafetyClass,
+        reason_code: FileSafetyReasonCode,
+        badge: String,
+        detail: String,
+    },
+}
+
+/// Bounded recursive safety audit of a candidate folder subtree:
+/// - Rejects ANY descendant junction, symlink, or mount point WITHOUT traversing into its target.
+/// - Rejects ANY descendant protected file/directory, driver/installer/game marker, system/immutable/
+///   read-only/cloud/multi-hardlink/locked file, or unreadable subdirectory.
+/// - Fails closed if the subtree exceeds `max_entries` or `MAX_FOLDER_VERIFY_DEPTH`.
+fn verify_directory_subtree_safety(
+    root_dir: &Path,
+    ctx: &SafetyPolicyContext<'_>,
+    fs_ops: &dyn CleanupFsOps,
+    cluster_bytes: u64,
+    max_entries: usize,
+) -> SubtreeSafetyOutcome {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root_dir.to_path_buf(), 0)];
+    let mut visited_entries: usize = 0;
+    let mut files_count: u64 = 0;
+    let mut dirs_count: u64 = 1; // includes root_dir itself
+    let mut total_logical_bytes: u64 = 0;
+    let mut total_allocated_bytes: u64 = 0;
+    let mut has_direct_portable_exe = false;
+
+    while let Some((cur_dir, depth)) = stack.pop() {
+        if depth > MAX_FOLDER_VERIFY_DEPTH {
+            return SubtreeSafetyOutcome::Blocked {
+                safety_class: FileSafetyClass::UnknownOrUnverified,
+                reason_code: FileSafetyReasonCode::UnverifiedIdentityOrRole,
+                badge: "Check required • Deeply nested folder".into(),
+                detail: "Folder nesting exceeds GRAVITY's verification depth limit and cannot be verified safely.".into(),
+            };
+        }
+
+        let mut children = Vec::new();
+        let remaining_budget = max_entries.saturating_sub(visited_entries);
+        let list_res = fs_ops.list_dir_entries(&cur_dir, &mut |entry| {
+            children.push(entry);
+            children.len() <= remaining_budget
+        });
+        if let Err(err) = list_res {
+            return match err {
+                CleanupFsError::AccessDenied(_) => SubtreeSafetyOutcome::Blocked {
+                    safety_class: FileSafetyClass::Protected,
+                    reason_code: FileSafetyReasonCode::PermissionDenied,
+                    badge: "Protected • Unreadable subfolder".into(),
+                    detail: format!(
+                        "Windows denied permission to inspect '{}'; GRAVITY leaves partially unreadable folders untouched.",
+                        cur_dir.display()
+                    ),
+                },
+                CleanupFsError::ReparsePointDetected(_) => SubtreeSafetyOutcome::Blocked {
+                    safety_class: FileSafetyClass::Protected,
+                    reason_code: FileSafetyReasonCode::ContainsProtectedItems,
+                    badge: "Protected • Contains junction or link".into(),
+                    detail: "Folder contains a junction, mount point, or symbolic link and cannot be removed in GRAVITY.".into(),
+                },
+                other => SubtreeSafetyOutcome::Blocked {
+                    safety_class: FileSafetyClass::UnknownOrUnverified,
+                    reason_code: FileSafetyReasonCode::UnverifiedIdentityOrRole,
+                    badge: "Check required • Cannot verify contents".into(),
+                    detail: format!(
+                        "Could not verify all contents inside '{}' ({other}).",
+                        cur_dir.display()
+                    ),
+                },
+            };
+        }
+
+        for child in children {
+            visited_entries += 1;
+            if visited_entries > max_entries {
+                return SubtreeSafetyOutcome::Blocked {
+                    safety_class: FileSafetyClass::UnknownOrUnverified,
+                    reason_code: FileSafetyReasonCode::UnverifiedIdentityOrRole,
+                    badge: "Check required • Too many items to verify".into(),
+                    detail: format!(
+                        "Folder contains more than {max_entries} items; open the folder and select smaller subfolders or files instead."
+                    ),
+                };
+            }
+
+            let child_path = cur_dir.join(&child.name);
+            let child_name_str = child.name.to_string_lossy();
+            let lower_name = child_name_str.to_ascii_lowercase();
+
+            // 1. NEVER traverse or delete a folder containing any junction, mount point, or symlink!
+            if child.is_reparse || child.is_name_surrogate_reparse {
+                return SubtreeSafetyOutcome::Blocked {
+                    safety_class: FileSafetyClass::Protected,
+                    reason_code: FileSafetyReasonCode::ContainsProtectedItems,
+                    badge: "Protected • Contains junction or link".into(),
+                    detail: format!(
+                        "Folder contains junction, mount point, or symbolic link '{}' which could reach protected items outside this folder.",
+                        child_name_str
+                    ),
+                };
+            }
+
+            if child.is_cloud_recall {
+                return SubtreeSafetyOutcome::Blocked {
+                    safety_class: FileSafetyClass::Protected,
+                    reason_code: FileSafetyReasonCode::ContainsProtectedItems,
+                    badge: "Protected • Contains cloud placeholders".into(),
+                    detail: format!(
+                        "Folder contains cloud-only placeholder '{}'. Manage cloud files in OneDrive or your cloud app.",
+                        child_name_str
+                    ),
+                };
+            }
+
+            if child.is_system || child.is_readonly {
+                return SubtreeSafetyOutcome::Blocked {
+                    safety_class: FileSafetyClass::Protected,
+                    reason_code: FileSafetyReasonCode::ContainsProtectedItems,
+                    badge: "Protected • Contains system or read-only item".into(),
+                    detail: format!(
+                        "Folder contains protected system or read-only item '{}'.",
+                        child_name_str
+                    ),
+                };
+            }
+
+            if let Some(prot) = match_structural_protection(&child_path, ctx.mount_root, ctx) {
+                return SubtreeSafetyOutcome::Blocked {
+                    safety_class: FileSafetyClass::Protected,
+                    reason_code: FileSafetyReasonCode::ContainsProtectedItems,
+                    badge: "Protected • Contains protected item".into(),
+                    detail: format!(
+                        "Folder contains protected item '{}': {}",
+                        child_name_str, prot.detail_reason
+                    ),
+                };
+            }
+
+            if let Some(marker_msg) = is_disallowed_subtree_marker_name(&lower_name, child.is_dir) {
+                return SubtreeSafetyOutcome::Blocked {
+                    safety_class: FileSafetyClass::Protected,
+                    reason_code: FileSafetyReasonCode::ContainsProtectedItems,
+                    badge: "Protected • Contains protected item".into(),
+                    detail: format!("{marker_msg} (found '{}').", child_name_str),
+                };
+            }
+
+            if child.is_dir {
+                match fs_ops.probe_entry(&child_path, cluster_bytes, false) {
+                    Ok(sub_probe) => {
+                        if !sub_probe.exists || !sub_probe.is_dir {
+                            return SubtreeSafetyOutcome::Blocked {
+                                safety_class: FileSafetyClass::UnknownOrUnverified,
+                                reason_code: FileSafetyReasonCode::UnverifiedIdentityOrRole,
+                                badge: "Check required • Subfolder changed".into(),
+                                detail: format!(
+                                    "Subfolder '{}' changed while GRAVITY was verifying this folder.",
+                                    child_name_str
+                                ),
+                            };
+                        }
+                        if sub_probe.is_reparse
+                            || sub_probe.is_name_surrogate_reparse
+                            || sub_probe.is_system
+                            || sub_probe.is_immutable
+                            || sub_probe.is_readonly
+                            || sub_probe.is_cloud_recall
+                        {
+                            return SubtreeSafetyOutcome::Blocked {
+                                safety_class: FileSafetyClass::Protected,
+                                reason_code: FileSafetyReasonCode::ContainsProtectedItems,
+                                badge: "Protected • Contains protected subfolder".into(),
+                                detail: format!(
+                                    "Subfolder '{}' is a junction, symlink, system, or read-only directory.",
+                                    child_name_str
+                                ),
+                            };
+                        }
+                    }
+                    Err(err) => {
+                        return SubtreeSafetyOutcome::Blocked {
+                            safety_class: FileSafetyClass::UnknownOrUnverified,
+                            reason_code: FileSafetyReasonCode::UnverifiedIdentityOrRole,
+                            badge: "Check required • Cannot verify subfolder".into(),
+                            detail: format!(
+                                "Could not verify subfolder '{}' ({err}).",
+                                child_name_str
+                            ),
+                        };
+                    }
+                }
+                dirs_count = dirs_count.saturating_add(1);
+                stack.push((child_path, depth + 1));
+            } else {
+                match fs_ops.probe_entry(&child_path, cluster_bytes, true) {
+                    Ok(fp) => {
+                        if !fp.exists || fp.is_dir {
+                            return SubtreeSafetyOutcome::Blocked {
+                                safety_class: FileSafetyClass::UnknownOrUnverified,
+                                reason_code: FileSafetyReasonCode::UnverifiedIdentityOrRole,
+                                badge: "Check required • Item changed".into(),
+                                detail: format!(
+                                    "File '{}' changed while GRAVITY was verifying this folder.",
+                                    child_name_str
+                                ),
+                            };
+                        }
+                        if fp.is_reparse
+                            || fp.is_name_surrogate_reparse
+                            || fp.is_system
+                            || fp.is_immutable
+                            || fp.is_readonly
+                            || fp.is_cloud_recall
+                        {
+                            return SubtreeSafetyOutcome::Blocked {
+                                safety_class: FileSafetyClass::Protected,
+                                reason_code: FileSafetyReasonCode::ContainsProtectedItems,
+                                badge: "Protected • Contains protected file".into(),
+                                detail: format!(
+                                    "Folder contains protected, system, read-only, cloud, or reparse file '{}'.",
+                                    child_name_str
+                                ),
+                            };
+                        }
+                        if fp.hardlink_count != 1 {
+                            return SubtreeSafetyOutcome::Blocked {
+                                safety_class: FileSafetyClass::Protected,
+                                reason_code: FileSafetyReasonCode::MultipleHardLinks,
+                                badge: "Protected • Contains hard-linked file".into(),
+                                detail: format!(
+                                    "Folder contains file '{}' with {} NTFS hard links.",
+                                    child_name_str, fp.hardlink_count
+                                ),
+                            };
+                        }
+                        if fp.is_in_use {
+                            return SubtreeSafetyOutcome::Blocked {
+                                safety_class: FileSafetyClass::UnknownOrUnverified,
+                                reason_code: FileSafetyReasonCode::LockedOrInUse,
+                                badge: "Check required • File in use".into(),
+                                detail: format!(
+                                    "File '{}' inside this folder is currently open in another program.",
+                                    child_name_str
+                                ),
+                            };
+                        }
+                        if fp.file_id.is_none() {
+                            return SubtreeSafetyOutcome::Blocked {
+                                safety_class: FileSafetyClass::UnknownOrUnverified,
+                                reason_code: FileSafetyReasonCode::UnverifiedIdentityOrRole,
+                                badge: "Check required • Unverified identity".into(),
+                                detail: format!(
+                                    "Could not verify stable file identity for '{}'.",
+                                    child_name_str
+                                ),
+                            };
+                        }
+                        if let Err(err) = fs_ops.probe_delete_permission(&child_path) {
+                            return SubtreeSafetyOutcome::Blocked {
+                                safety_class: FileSafetyClass::Protected,
+                                reason_code: FileSafetyReasonCode::PermissionDenied,
+                                badge: "Protected • Permission denied".into(),
+                                detail: format!(
+                                    "Windows denied delete permission for '{}' inside this folder ({err}).",
+                                    child_name_str
+                                ),
+                            };
+                        }
+
+                        files_count = files_count.saturating_add(1);
+                        total_logical_bytes = total_logical_bytes.saturating_add(fp.logical_bytes);
+                        total_allocated_bytes =
+                            total_allocated_bytes.saturating_add(fp.allocated_bytes);
+                        if depth <= 1 && lower_name.ends_with(".exe") {
+                            has_direct_portable_exe = true;
+                        }
+                    }
+                    Err(CleanupFsError::AccessDenied(_)) => {
+                        return SubtreeSafetyOutcome::Blocked {
+                            safety_class: FileSafetyClass::Protected,
+                            reason_code: FileSafetyReasonCode::PermissionDenied,
+                            badge: "Protected • Access denied".into(),
+                            detail: format!(
+                                "Windows denied permission to inspect '{}'.",
+                                child_name_str
+                            ),
+                        };
+                    }
+                    Err(other) => {
+                        return SubtreeSafetyOutcome::Blocked {
+                            safety_class: FileSafetyClass::UnknownOrUnverified,
+                            reason_code: FileSafetyReasonCode::UnverifiedIdentityOrRole,
+                            badge: "Check required • Cannot verify file".into(),
+                            detail: format!("Could not verify '{}' ({other}).", child_name_str),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    SubtreeSafetyOutcome::Clean(VerifiedSubtreeSummary {
+        total_logical_bytes,
+        total_allocated_bytes,
+        item_count: files_count.saturating_add(dirs_count),
+        files_count,
+        dirs_count,
+        has_direct_portable_exe,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_live_directory_safety(
+    trimmed: &str,
+    norm_key: String,
+    canonical: crate::platform::ResolvedCanonicalPaths,
+    canonical_str: String,
+    probe: &CleanupNodeProbe,
+    ctx: &SafetyPolicyContext<'_>,
+    fs_ops: &dyn CleanupFsOps,
+    cluster_bytes: u64,
+    max_folder_entries: usize,
+) -> LiveFileSafetyVerdict {
+    let os_family = ctx.os_family();
+    let verified_destructive = matches!(os_family, HostOsFamily::Windows);
+    let mount_key = ctx.norm_key(ctx.mount_root);
+    let canon_dir_key = ctx.norm_key(&canonical.mount_anchored_path);
+
+    if probe.is_name_surrogate_reparse || probe.is_reparse {
+        return build_blocked_verdict(
+            trimmed,
+            norm_key,
+            Some(canonical_str),
+            FileSafetyClass::Protected,
+            FileSafetyReasonCode::ReparseOrSymlink,
+            "Protected • Junction or symlink",
+            "Directory junctions, mount points, and symbolic links cannot be deleted in GRAVITY.",
+            None,
+            None,
+            None,
+            Some(probe),
+        );
+    }
+
+    if probe.is_cloud_recall {
+        return build_blocked_verdict(
+            trimmed,
+            norm_key,
+            Some(canonical_str),
+            FileSafetyClass::Protected,
+            FileSafetyReasonCode::CloudPlaceholder,
+            "Protected • Cloud folder",
+            "Cloud-backed placeholder folders must be managed in OneDrive or your cloud app.",
+            None,
+            None,
+            None,
+            Some(probe),
+        );
+    }
+
+    if probe.is_system || probe.is_immutable {
+        return build_blocked_verdict(
+            trimmed,
+            norm_key,
+            Some(canonical_str),
+            FileSafetyClass::Protected,
+            FileSafetyReasonCode::SystemAttributeProtected,
+            "Protected • Windows needs this",
+            "Folder carries a Windows SYSTEM or immutable attribute and cannot be removed.",
+            None,
+            None,
+            None,
+            Some(probe),
+        );
+    }
+
+    if probe.is_readonly {
+        return build_blocked_verdict(
+            trimmed,
+            norm_key,
+            Some(canonical_str),
+            FileSafetyClass::Protected,
+            FileSafetyReasonCode::ReadOnlyAttribute,
+            "Protected • Read-only folder",
+            "Folder is marked read-only in Windows.",
+            None,
+            None,
+            None,
+            Some(probe),
+        );
+    }
+
+    if let Some(ancestor_reason) =
+        directory_is_ancestor_of_protected_or_known_root(&canon_dir_key, &mount_key, ctx)
+    {
+        return build_blocked_verdict(
+            trimmed,
+            norm_key,
+            Some(canonical_str),
+            FileSafetyClass::Protected,
+            FileSafetyReasonCode::ContainsProtectedItems,
+            "Protected • Contains protected root",
+            ancestor_reason,
+            None,
+            None,
+            None,
+            Some(probe),
+        );
+    }
+
+    // Check both the folder itself AND its ancestors for managed game / formal installer markers.
+    let synthetic_child_probe_path = canonical
+        .mount_anchored_path
+        .join("__gravity_folder_probe__");
+    match detect_live_standalone_game_or_installed_app(
+        &synthetic_child_probe_path,
+        ctx.mount_root,
+        os_family,
+        fs_ops,
+    ) {
+        AncestorInstallationCheck::VerifiedNoMarkers => {}
+        AncestorInstallationCheck::Protected(m) => {
+            return build_blocked_verdict(
+                trimmed,
+                norm_key,
+                Some(canonical_str),
+                FileSafetyClass::Protected,
+                m.reason_code,
+                m.badge_label,
+                m.detail_reason,
+                m.uninstall_guidance,
+                m.installed_game,
+                m.launcher_label,
+                Some(probe),
+            );
+        }
+        AncestorInstallationCheck::InspectionFailed(msg) => {
+            return build_blocked_verdict(
+                trimmed,
+                norm_key,
+                Some(canonical_str),
+                FileSafetyClass::UnknownOrUnverified,
+                FileSafetyReasonCode::UnverifiedIdentityOrRole,
+                "Check required • Cannot verify folder",
+                msg,
+                None,
+                None,
+                None,
+                Some(probe),
+            );
+        }
+    }
+
+    let Some(verified_fid) = probe.file_id else {
+        return build_blocked_verdict(
+            trimmed,
+            norm_key,
+            Some(canonical_str),
+            FileSafetyClass::UnknownOrUnverified,
+            FileSafetyReasonCode::UnverifiedIdentityOrRole,
+            "Check required • Unverified identity",
+            "Stable folder identity could not be verified on this volume.",
+            None,
+            None,
+            None,
+            Some(probe),
+        );
+    };
+
+    if let Err(err) = fs_ops.probe_delete_permission(&canonical.mount_anchored_path) {
+        let (class, code, badge, detail) = match err {
+            CleanupFsError::AccessDenied(_) => (
+                FileSafetyClass::Protected,
+                FileSafetyReasonCode::PermissionDenied,
+                "Protected • Permission denied",
+                "Your Windows user account does not have permission to remove this folder."
+                    .to_string(),
+            ),
+            CleanupFsError::InUse(_) => (
+                FileSafetyClass::UnknownOrUnverified,
+                FileSafetyReasonCode::LockedOrInUse,
+                "Check required • Folder in use",
+                "Folder is currently in use by another running process.".to_string(),
+            ),
+            other => (
+                FileSafetyClass::UnknownOrUnverified,
+                FileSafetyReasonCode::UnverifiedIdentityOrRole,
+                "Check required • Cannot verify permissions",
+                format!("Could not verify delete permission for this folder ({other})."),
+            ),
+        };
+        return build_blocked_verdict(
+            trimmed,
+            norm_key,
+            Some(canonical_str),
+            class,
+            code,
+            badge,
+            detail,
+            None,
+            None,
+            None,
+            Some(probe),
+        );
+    }
+
+    // Check whether the folder is inside a verified Known Personal Folder / personal root FIRST,
+    // then run the full bounded recursive subtree safety check!
+    let personal_verdict = verify_live_positive_personal_location(
+        &canonical.mount_anchored_path,
+        &canonical.host_final_path,
+        ctx,
+        fs_ops,
+    );
+    if let PersonalLocationVerdict::InspectionFailed(msg) = personal_verdict {
+        return build_blocked_verdict(
+            trimmed,
+            norm_key,
+            Some(canonical_str),
+            FileSafetyClass::UnknownOrUnverified,
+            FileSafetyReasonCode::UnverifiedIdentityOrRole,
+            "Check required • Cannot verify folder",
+            msg,
+            None,
+            None,
+            None,
+            Some(probe),
+        );
+    }
+    let is_in_personal_root = matches!(
+        personal_verdict,
+        PersonalLocationVerdict::VerifiedApprovedRoot
+    );
+
+    let budget = if max_folder_entries == 0 {
+        MAX_FOLDER_BROWSE_VERIFY_ENTRIES
+    } else {
+        max_folder_entries
+    };
+    let subtree = match verify_directory_subtree_safety(
+        &canonical.mount_anchored_path,
+        ctx,
+        fs_ops,
+        cluster_bytes,
+        budget,
+    ) {
+        SubtreeSafetyOutcome::Clean(summary) => summary,
+        SubtreeSafetyOutcome::Blocked {
+            safety_class,
+            reason_code,
+            badge,
+            detail,
+        } => {
+            return build_blocked_verdict(
+                trimmed,
+                norm_key,
+                Some(canonical_str),
+                safety_class,
+                reason_code,
+                badge,
+                detail,
+                None,
+                None,
+                None,
+                Some(probe),
+            );
+        }
+    };
+
+    // Determine positive eligibility: either inside a verified personal root OR a verified
+    // standalone/portable app folder on any drive (contains a direct regular user `.exe`, passed
+    // all OS/app/game/driver/junction/subtree checks).
+    let (reason_code, badge, headline, detail) = if is_in_personal_root {
+        if verified_destructive {
+            (
+                FileSafetyReasonCode::ApprovedUserLocation,
+                "User folder".to_string(),
+                ELIGIBLE_FOLDER_DETAIL_HEADLINE.to_string(),
+                format!(
+                    "Verified personal folder ({} items) with no protected files or junctions. Move to Recycle Bin is default.",
+                    subtree.item_count
+                ),
+            )
+        } else {
+            (
+                FileSafetyReasonCode::ApprovedUserLocation,
+                "User folder • Read-only".to_string(),
+                format!(
+                    "Read-only in GRAVITY on {} — use {}.",
+                    os_family.os_display_name(),
+                    os_family.reveal_action_label()
+                ),
+                format!(
+                    "Verified personal folder. Destructive actions stay read-only on {}.",
+                    os_family.os_display_name()
+                ),
+            )
+        }
+    } else if subtree.has_direct_portable_exe {
+        if verified_destructive {
+            (
+                FileSafetyReasonCode::StandalonePortableApp,
+                "Standalone app folder".to_string(),
+                ELIGIBLE_STANDALONE_APP_DETAIL_HEADLINE.to_string(),
+                format!(
+                    "Verified standalone/portable app folder ({} items) with no system, installer, managed game, or junction targets. Move to Recycle Bin is default.",
+                    subtree.item_count
+                ),
+            )
+        } else {
+            (
+                FileSafetyReasonCode::StandalonePortableApp,
+                "Standalone app • Read-only".to_string(),
+                format!(
+                    "Read-only in GRAVITY on {} — use {}.",
+                    os_family.os_display_name(),
+                    os_family.reveal_action_label()
+                ),
+                format!(
+                    "Verified standalone app folder. Destructive actions stay read-only on {}.",
+                    os_family.os_display_name()
+                ),
+            )
+        }
+    } else {
+        return build_blocked_verdict(
+            trimmed,
+            norm_key,
+            Some(canonical_str),
+            FileSafetyClass::UnknownOrUnverified,
+            FileSafetyReasonCode::UnverifiedPersonalLocation,
+            "Check required • Unverified folder",
+            format!(
+                "Folder is outside your verified {} personal folders and is not a verified standalone/portable app folder. Visible for disk accounting and kept read-only.",
+                os_family.os_display_name()
+            ),
+            None,
+            None,
+            None,
+            Some(probe),
+        );
+    };
+
+    let verified = VerifiedLiveFileIdentity {
+        entry_kind: CleanupEntryKind::Directory,
+        canonical_mount_path: canonical.mount_anchored_path,
+        canonical_host_path: canonical.host_final_path,
+        file_id: verified_fid,
+        logical_bytes: subtree.total_logical_bytes,
+        allocated_bytes: subtree.total_allocated_bytes,
+        item_count: subtree.item_count,
+        files_count: subtree.files_count,
+        dirs_count: subtree.dirs_count,
+        modified_time_100ns: probe.modified_time_100ns,
+        creation_time_100ns: probe.creation_time_100ns,
+        hardlink_count: 1,
+    };
+
+    LiveFileSafetyVerdict {
+        item: FileSafetyInspectionItem {
+            requested_path: trimmed.to_string(),
+            normalized_path_key: norm_key,
+            canonical_path: Some(canonical_str),
+            entry_kind: CleanupEntryKind::Directory,
+            safety_class: FileSafetyClass::OrdinaryEligibleUserFile,
+            reason_code,
+            can_recycle: verified_destructive,
+            can_manual_delete: verified_destructive,
+            can_auto_cleanup: false,
+            can_quarantine: false,
+            badge_label: badge,
+            detail_headline: headline,
+            detail_reason: detail,
+            uninstall_guidance: None,
+            installed_game: None,
+            launcher_label: None,
+            allocated_bytes: subtree.total_allocated_bytes,
+            logical_bytes: subtree.total_logical_bytes,
             hardlink_count: 1,
             is_in_use: false,
             is_readonly: false,
@@ -3332,6 +4259,9 @@ pub fn map_reason_code_to_manual_block_reason(
         FileSafetyReasonCode::ReparseOrSymlink => ManualDeleteBlockReason::ReparseOrSymlink,
         FileSafetyReasonCode::CloudPlaceholder => ManualDeleteBlockReason::CloudPlaceholder,
         FileSafetyReasonCode::DirectoryNotAllowed => ManualDeleteBlockReason::DirectoryNotAllowed,
+        FileSafetyReasonCode::ContainsProtectedItems => {
+            ManualDeleteBlockReason::ContainsProtectedItems
+        }
         FileSafetyReasonCode::MalformedOrAliasPath => ManualDeleteBlockReason::MalformedOrAliasPath,
         FileSafetyReasonCode::OutsideSelectedVolume => ManualDeleteBlockReason::OutsideVolume,
         FileSafetyReasonCode::NotFound => ManualDeleteBlockReason::NotFound,
@@ -3342,7 +4272,9 @@ pub fn map_reason_code_to_manual_block_reason(
         | FileSafetyReasonCode::VolumeUnavailableOrStale => {
             ManualDeleteBlockReason::UnverifiedIdentity
         }
-        FileSafetyReasonCode::DocumentedTempRule | FileSafetyReasonCode::ApprovedUserLocation => {
+        FileSafetyReasonCode::DocumentedTempRule
+        | FileSafetyReasonCode::ApprovedUserLocation
+        | FileSafetyReasonCode::StandalonePortableApp => {
             ManualDeleteBlockReason::UnverifiedIdentity
         }
     }
@@ -3668,6 +4600,7 @@ mod tests {
             default_quarantine_root: &default_vault,
             env: &env,
             verified_personal_roots: &[],
+            registered_app_install_dirs: &[],
             current_user_profile_override: None,
             system_temp_override: None,
             volume_has_windows_dir: true,
@@ -3681,6 +4614,7 @@ mod tests {
             default_quarantine_root: &default_vault,
             env: &env,
             verified_personal_roots: &verified_d_roots,
+            registered_app_install_dirs: &[],
             current_user_profile_override: None,
             system_temp_override: None,
             volume_has_windows_dir: false,
@@ -3953,6 +4887,7 @@ mod tests {
             default_quarantine_root: &default_vault,
             env: &env,
             verified_personal_roots: &[],
+            registered_app_install_dirs: &[],
             current_user_profile_override: None,
             system_temp_override: None,
             volume_has_windows_dir: true,
@@ -4058,6 +4993,7 @@ mod tests {
             default_quarantine_root: &linux_vault,
             env: &linux_env,
             verified_personal_roots: &[],
+            registered_app_install_dirs: &[],
             current_user_profile_override: None,
             system_temp_override: None,
             volume_has_windows_dir: false,
@@ -4154,6 +5090,7 @@ mod tests {
             default_quarantine_root: &mac_vault,
             env: &mac_env,
             verified_personal_roots: &[],
+            registered_app_install_dirs: &[],
             current_user_profile_override: None,
             system_temp_override: None,
             volume_has_windows_dir: false,

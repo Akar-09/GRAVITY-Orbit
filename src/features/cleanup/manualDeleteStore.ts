@@ -12,14 +12,18 @@ import {
 import { useDriveStore } from "../drives/driveStore";
 import { useSettingsStore } from "../settings/settingsStore";
 import type {
+  CleanupEntryKind,
   DeleteItemSkipReason,
   FileSafetyInspectionItem,
   ManualDeleteInspectionSummary,
   ManualDeleteTargetInspection,
+  ManualRemovalMode,
   PermanentDeleteReport,
 } from "../../types/cleanup";
+import type { VolumeInfo } from "../../types/drive";
 import type { FileCategory, ScannedSafetyHint } from "../../types/explorer";
 import type { GravityIpcError } from "../../types/ipc";
+import type { ScanProgressEvent, ScanSummary } from "../../types/scan";
 
 export const MAX_VISIBLE_SAFETY_BATCH = 200;
 
@@ -27,6 +31,7 @@ export interface ManualFileSelectionItem {
   readonly path: string;
   readonly name: string;
   readonly estimatedBytes: number;
+  readonly entryKind?: CleanupEntryKind | undefined;
   readonly category?: FileCategory | null | undefined;
   readonly safetyHint?: ScannedSafetyHint | null | undefined;
 }
@@ -34,10 +39,40 @@ export interface ManualFileSelectionItem {
 export interface FocusedFileInspectionTarget {
   readonly path: string;
   readonly name: string;
+  readonly entryKind?: CleanupEntryKind | undefined;
   readonly allocatedBytes: number;
   readonly logicalBytes: number;
   readonly category: FileCategory | null;
   readonly safetyHint: ScannedSafetyHint | null;
+}
+
+export interface ManualRemovalRescanState {
+  readonly deletionId: string;
+  readonly volumeId: string;
+  readonly scanId: string | null;
+  readonly attemptSeq: number;
+  readonly status: "rescanning" | "completed" | "failed" | "skipped";
+  readonly rescanWasPartial: boolean;
+  readonly freeBytesBefore: number | null;
+  readonly freeBytesAfter: number | null;
+  readonly freeSpaceDeltaBytes: number | null;
+  readonly note: string | null;
+}
+
+export interface RemovalScanLookupSnapshot {
+  readonly activeScan: ScanProgressEvent | null;
+  readonly lastAttemptByVolume: Record<string, ScanSummary | null>;
+  readonly finishedSummariesById?: Record<string, ScanSummary | undefined>;
+  readonly errorByVolume: Record<string, GravityIpcError | null>;
+}
+
+export interface BeginPostRemovalRescanParams {
+  readonly report: PermanentDeleteReport;
+  readonly activeScan: ScanProgressEvent | null;
+  readonly isCleanupScanBusy: boolean;
+  readonly startScan: (volumeId: string) => Promise<string | null | void>;
+  readonly getScanSnapshot: () => RemovalScanLookupSnapshot;
+  readonly readFreshVolume: (volumeId: string) => Promise<VolumeInfo | null>;
 }
 
 export interface FileContextMenuState {
@@ -89,6 +124,8 @@ export function formatDeleteSkipReasonBadge(
       return "Protected / Restricted";
     case "unverified_identity":
       return "Unverified File Identity";
+    case "recycle_bin_unavailable":
+      return "Recycle Bin Unavailable";
     case "cancelled":
       return "Cancelled";
     case "io_error":
@@ -186,6 +223,8 @@ export interface ManualDeleteStoreState {
   activeInspection: ManualDeleteInspectionSummary | null;
   isDeleting: boolean;
   lastReport: PermanentDeleteReport | null;
+  removalRescan: ManualRemovalRescanState | null;
+  removalRescanSeq: number;
   error: GravityIpcError | null;
   inspectSeq: number;
   safetySeq: number;
@@ -230,8 +269,16 @@ export interface ManualDeleteStoreState {
     explicitGroupFiles?: readonly ManualFileSelectionItem[] | undefined;
   }) => Promise<void>;
   closeContextMenu: () => void;
-  openConfirmationFromContextMenu: () => void;
-  openConfirmationForSelectedFiles: (volumeId: string) => Promise<void>;
+  openConfirmationFromContextMenu: (mode?: ManualRemovalMode) => void;
+  openConfirmationForSelectedFiles: (
+    volumeId: string,
+    mode?: ManualRemovalMode,
+  ) => Promise<void>;
+  openConfirmationForPaths: (
+    volumeId: string,
+    paths: readonly string[],
+    mode?: ManualRemovalMode,
+  ) => Promise<void>;
   cancelConfirmation: () => void;
   executeConfirmedDelete: (options?: {
     activeScanId?: string | null | undefined;
@@ -242,6 +289,13 @@ export interface ManualDeleteStoreState {
         ) => Promise<void>)
       | undefined;
   }) => Promise<PermanentDeleteReport | null>;
+  beginPostRemovalRescan: (
+    params: BeginPostRemovalRescanParams,
+  ) => Promise<void>;
+  handleObservedRemovalScanResult: (
+    summary: ScanSummary,
+    readFreshVolume: (volumeId: string) => Promise<VolumeInfo | null>,
+  ) => Promise<void>;
   dismissMixedSelectionNotice: () => void;
   dismissReport: () => void;
   dismissError: () => void;
@@ -270,6 +324,8 @@ export function createManualDeleteStore(
     activeInspection: null,
     isDeleting: false,
     lastReport: null,
+    removalRescan: null,
+    removalRescanSeq: 0,
     error: null,
     inspectSeq: 0,
     safetySeq: 0,
@@ -1024,6 +1080,7 @@ export function createManualDeleteStore(
         const inspection = await api.inspectManualDeleteTargets(
           volumeId,
           targetFiles.map((f) => f.path),
+          "recycle_bin",
         );
         if (
           get().inspectSeq !== seq ||
@@ -1108,7 +1165,7 @@ export function createManualDeleteStore(
       }
     },
 
-    openConfirmationFromContextMenu: () => {
+    openConfirmationFromContextMenu: (mode = "recycle_bin") => {
       const menu = get().contextMenu;
       if (
         !menu ||
@@ -1117,6 +1174,21 @@ export function createManualDeleteStore(
         menu.inspection.removableCount === 0 ||
         !menu.inspection.sessionId
       ) {
+        return;
+      }
+      if (
+        menu.inspection.removalMode !== undefined &&
+        mode !== menu.inspection.removalMode
+      ) {
+        const paths = menu.targetFiles.map((f) => f.path);
+        const volumeId = menu.volumeId;
+        const prevSessionId = menu.inspection.sessionId;
+        set({ contextMenu: null });
+        get().revokeBackendAuthorizations({
+          sessionId: prevSessionId,
+          volumeId,
+        });
+        void get().openConfirmationForPaths(volumeId, paths, mode);
         return;
       }
       const excluded =
@@ -1131,14 +1203,14 @@ export function createManualDeleteStore(
       });
     },
 
-    openConfirmationForSelectedFiles: async (volumeId) => {
-      if (get().readOnlyProtectedByVolume[volumeId]) {
-        return;
-      }
-      const selectedMap = get().selectedByVolume[volumeId] ?? {};
-      const selectedList = Object.values(selectedMap);
+    openConfirmationForPaths: async (
+      volumeId,
+      paths,
+      mode = "recycle_bin",
+    ) => {
       if (
-        selectedList.length === 0 ||
+        get().readOnlyProtectedByVolume[volumeId] ||
+        paths.length === 0 ||
         get().isOpeningConfirm ||
         get().isDeleting
       ) {
@@ -1163,7 +1235,8 @@ export function createManualDeleteStore(
       try {
         const inspection = await api.inspectManualDeleteTargets(
           volumeId,
-          selectedList.map((f) => f.path),
+          paths,
+          mode,
         );
         if (
           get().inspectSeq !== seq ||
@@ -1186,7 +1259,7 @@ export function createManualDeleteStore(
           const reasonMsg =
             excluded[0]?.blockMessage ??
             inspection.targets[0]?.blockMessage ??
-            "None of the selected files are eligible for deletion in GRAVITY.";
+            "None of the selected items are eligible for removal in GRAVITY.";
           set((state) => ({
             isOpeningConfirm: false,
             selectedByVolume: {
@@ -1210,7 +1283,6 @@ export function createManualDeleteStore(
           for (const ex of excluded) {
             delete nextSelected[normalizeWinPathKey(ex.path)];
           }
-          // Also check by original selected paths in case canonical path differed
           const eligibleKeySet = new Set(
             (
               inspection.eligibleTargets ??
@@ -1246,6 +1318,22 @@ export function createManualDeleteStore(
           error: normalizeIpcError(err, "VALIDATION_ERROR"),
         });
       }
+    },
+
+    openConfirmationForSelectedFiles: async (
+      volumeId,
+      mode = "recycle_bin",
+    ) => {
+      const selectedMap = get().selectedByVolume[volumeId] ?? {};
+      const selectedList = Object.values(selectedMap);
+      if (selectedList.length === 0) {
+        return;
+      }
+      await get().openConfirmationForPaths(
+        volumeId,
+        selectedList.map((f) => f.path),
+        mode,
+      );
     },
 
     cancelConfirmation: () => {
@@ -1316,6 +1404,8 @@ export function createManualDeleteStore(
             activeInspection: null,
             mixedSelectionNotice: null,
             lastReport: report,
+            removalRescan: null,
+            removalRescanSeq: state.removalRescanSeq + 1,
             safetyByVolume: {
               ...state.safetyByVolume,
               [inspection.volumeId]: nextSafetyMap,
@@ -1344,8 +1434,246 @@ export function createManualDeleteStore(
       }
     },
 
+    beginPostRemovalRescan: async ({
+      report,
+      activeScan,
+      isCleanupScanBusy,
+      startScan,
+      getScanSnapshot,
+      readFreshVolume,
+    }) => {
+      if (report.deletedFilesCount === 0) {
+        return;
+      }
+      const attemptSeq = get().removalRescanSeq + 1;
+      const volumeId = report.volumeId;
+
+      if (isCleanupScanBusy || activeScan !== null) {
+        set({
+          removalRescanSeq: attemptSeq,
+          removalRescan: {
+            deletionId: report.deletionId,
+            volumeId,
+            scanId: null,
+            attemptSeq,
+            status: "skipped",
+            rescanWasPartial: false,
+            freeBytesBefore: report.volumeFreeBytesBefore,
+            freeBytesAfter: report.volumeFreeBytesAfter,
+            freeSpaceDeltaBytes: report.volumeFreeDeltaBytes,
+            note: "Automatic drive refresh skipped because another scan was already running. Click Scan drive to refresh folder sizes.",
+          },
+        });
+        return;
+      }
+
+      const prevAttemptId =
+        getScanSnapshot().lastAttemptByVolume[volumeId]?.scanId ?? null;
+
+      set({
+        removalRescanSeq: attemptSeq,
+        removalRescan: {
+          deletionId: report.deletionId,
+          volumeId,
+          scanId: null,
+          attemptSeq,
+          status: "rescanning",
+          rescanWasPartial: false,
+          freeBytesBefore: report.volumeFreeBytesBefore,
+          freeBytesAfter: null,
+          freeSpaceDeltaBytes: null,
+          note: null,
+        },
+      });
+
+      let returnedScanId: string | null | void;
+      try {
+        returnedScanId = await startScan(volumeId);
+      } catch (err: unknown) {
+        if (get().removalRescanSeq !== attemptSeq) {
+          return;
+        }
+        set({
+          removalRescan: {
+            deletionId: report.deletionId,
+            volumeId,
+            scanId: null,
+            attemptSeq,
+            status: "failed",
+            rescanWasPartial: false,
+            freeBytesBefore: report.volumeFreeBytesBefore,
+            freeBytesAfter: report.volumeFreeBytesAfter,
+            freeSpaceDeltaBytes: report.volumeFreeDeltaBytes,
+            note: normalizeIpcError(err, "INTERNAL_ERROR").message,
+          },
+        });
+        return;
+      }
+
+      if (get().removalRescanSeq !== attemptSeq) {
+        return;
+      }
+
+      const snap = getScanSnapshot();
+      let startedScanId: string | null =
+        typeof returnedScanId === "string" && returnedScanId.trim().length > 0
+          ? returnedScanId.trim()
+          : null;
+      if (
+        startedScanId === null &&
+        snap.activeScan &&
+        snap.activeScan.volumeId === volumeId &&
+        snap.activeScan.scanId !== prevAttemptId
+      ) {
+        startedScanId = snap.activeScan.scanId;
+      }
+      if (startedScanId === null) {
+        const latest = snap.lastAttemptByVolume[volumeId];
+        if (
+          latest &&
+          latest.volumeId === volumeId &&
+          latest.scanId !== prevAttemptId
+        ) {
+          startedScanId = latest.scanId;
+        }
+      }
+
+      if (startedScanId === null) {
+        set({
+          removalRescan: {
+            deletionId: report.deletionId,
+            volumeId,
+            scanId: null,
+            attemptSeq,
+            status: "failed",
+            rescanWasPartial: false,
+            freeBytesBefore: report.volumeFreeBytesBefore,
+            freeBytesAfter: report.volumeFreeBytesAfter,
+            freeSpaceDeltaBytes: report.volumeFreeDeltaBytes,
+            note: "Could not confirm the refreshed drive scan ID. Click Scan drive to refresh folder sizes.",
+          },
+        });
+        return;
+      }
+
+      set((state) =>
+        state.removalRescan &&
+        state.removalRescan.attemptSeq === attemptSeq &&
+        state.removalRescan.status === "rescanning"
+          ? {
+              removalRescan: {
+                ...state.removalRescan,
+                scanId: startedScanId,
+              },
+            }
+          : state,
+      );
+
+      // Handle fast scans that finished before startScan resolved — strictly matching startedScanId!
+      const fastSummary =
+        snap.finishedSummariesById?.[startedScanId] ??
+        (snap.lastAttemptByVolume[volumeId]?.scanId === startedScanId
+          ? snap.lastAttemptByVolume[volumeId]
+          : null);
+      if (
+        fastSummary &&
+        fastSummary.volumeId === volumeId &&
+        fastSummary.scanId === startedScanId
+      ) {
+        await get().handleObservedRemovalScanResult(
+          fastSummary,
+          readFreshVolume,
+        );
+      }
+    },
+
+    handleObservedRemovalScanResult: async (summary, readFreshVolume) => {
+      const wait = get().removalRescan;
+      const report = get().lastReport;
+      if (
+        !wait ||
+        !report ||
+        wait.status !== "rescanning" ||
+        wait.deletionId !== report.deletionId ||
+        wait.volumeId !== summary.volumeId
+      ) {
+        return;
+      }
+      // Strictly reject any earlier/stale scan while scanId is null or mismatched!
+      if (wait.scanId === null || wait.scanId !== summary.scanId) {
+        return;
+      }
+      const expectedSeq = wait.attemptSeq;
+      if (get().removalRescanSeq !== expectedSeq) {
+        return;
+      }
+
+      if (summary.outcome !== "completed" && summary.outcome !== "partial") {
+        set({
+          removalRescan: {
+            ...wait,
+            status: "failed",
+            rescanWasPartial: false,
+            freeBytesAfter: report.volumeFreeBytesAfter,
+            freeSpaceDeltaBytes: report.volumeFreeDeltaBytes,
+            note:
+              summary.outcome === "cancelled"
+                ? "Drive rescan was cancelled before refreshing folder sizes."
+                : (summary.failureReason ??
+                  "Drive rescan did not complete cleanly."),
+          },
+        });
+        return;
+      }
+
+      const freshVol = await readFreshVolume(wait.volumeId);
+      if (get().removalRescanSeq !== expectedSeq) {
+        return;
+      }
+
+      const stableBefore =
+        report.isStableVolumeId !== false &&
+        report.volumeFreeBytesBefore !== null;
+      const stableAfter =
+        freshVol !== null &&
+        freshVol.isStableId &&
+        freshVol.capacity !== null;
+      const freeAfter = stableAfter
+        ? freshVol.capacity!.freeBytes
+        : report.volumeFreeBytesAfter;
+      const freeDelta =
+        stableBefore && stableAfter
+          ? freshVol.capacity!.freeBytes - report.volumeFreeBytesBefore!
+          : report.isStableVolumeId === false
+            ? null
+            : report.volumeFreeDeltaBytes;
+      const note =
+        summary.outcome === "partial"
+          ? "Drive rescan completed partially (some protected folders were skipped). Free space reflects the refreshed Windows reading."
+          : report.isStableVolumeId === false || !stableAfter
+            ? "Drive rescan finished, but Windows did not report a stable volume identity for before-and-after free-space comparison."
+            : null;
+
+      set({
+        removalRescan: {
+          ...wait,
+          status: "completed",
+          rescanWasPartial: summary.outcome === "partial",
+          freeBytesBefore: report.volumeFreeBytesBefore,
+          freeBytesAfter: freeAfter,
+          freeSpaceDeltaBytes: freeDelta,
+          note,
+        },
+      });
+    },
+
     dismissMixedSelectionNotice: () => set({ mixedSelectionNotice: null }),
-    dismissReport: () => set({ lastReport: null }),
+    dismissReport: () =>
+      set((state) => ({
+        lastReport: null,
+        removalRescan: null,
+        removalRescanSeq: state.removalRescanSeq + 1,
+      })),
     dismissError: () => set({ error: null }),
   }));
 }

@@ -31,6 +31,9 @@ pub struct AppErrorPayload {
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("Feature unavailable on this platform: {0}")]
+    PlatformUnsupported(String),
+
     #[error("Volume not found: {0}")]
     VolumeNotFound(String),
 
@@ -94,6 +97,12 @@ impl AppError {
 
     pub fn to_payload(&self) -> AppErrorPayload {
         match self {
+            Self::PlatformUnsupported(msg) => AppErrorPayload {
+                code: AppErrorCode::PlatformUnsupported,
+                message: msg.clone(),
+                recoverable: true,
+                details: None,
+            },
             Self::VolumeNotFound(id) => AppErrorPayload {
                 code: AppErrorCode::VolumeNotFound,
                 message: format!("The requested volume ({id}) is no longer available."),

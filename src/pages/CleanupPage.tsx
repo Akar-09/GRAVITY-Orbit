@@ -191,6 +191,8 @@ function formatDeleteSkipReasonLabel(
       return "Protected / Restricted";
     case "unverified_identity":
       return "Unverified File Identity";
+    case "recycle_bin_unavailable":
+      return "Recycle Bin Unavailable";
     case "cancelled":
       return "Cancelled";
     case "io_error":

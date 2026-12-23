@@ -55,6 +55,7 @@ export interface PlatformCapabilities {
   readonly supportsVerifiedManualDelete: boolean;
   readonly supportsVerifiedCleanupDelete: boolean;
   readonly supportsVerifiedQuarantine: boolean;
+  readonly supportsWindowsAppUninstall?: boolean | undefined;
   readonly supportsReadOnlyCleanupInspection: boolean;
   readonly supportsSystemTray: boolean;
   readonly supportsSecureAiKeyStore: boolean;

@@ -11,6 +11,7 @@ import {
   Layers,
   Loader2,
   Lock,
+  RotateCcw,
   ShieldAlert,
   Trash2,
 } from "lucide-react";
@@ -85,6 +86,7 @@ export interface StorageExplorerTableProps {
     | ((visibleFiles: readonly ManualFileSelectionItem[]) => void)
     | undefined;
   readonly onClearFileSelection?: (() => void) | undefined;
+  readonly onRequestRecycleSelectedFiles?: (() => void) | undefined;
   readonly onRequestDeleteSelectedFiles?: (() => void) | undefined;
   readonly onOpenFileContextMenu?:
     | ((x: number, y: number, file: ManualFileSelectionItem) => void)
@@ -170,6 +172,7 @@ export function StorageExplorerTable({
   onSelectFileRange,
   onSelectAllEligibleFiles,
   onClearFileSelection,
+  onRequestRecycleSelectedFiles,
   onRequestDeleteSelectedFiles,
   onOpenFileContextMenu,
 }: StorageExplorerTableProps) {
@@ -235,19 +238,20 @@ export function StorageExplorerTable({
 
   const anyPagingBusy = isLoading || isLoadingMore || isLoadingEarlier;
 
-  const visibleFileItems: ManualFileSelectionItem[] = currentPath
+  const visibleSelectableItems: ManualFileSelectionItem[] = currentPath
     ? items
-        .filter((r) => r.kind === "file")
+        .filter((r) => r.kind === "file" || r.kind === "directory")
         .map((r) => ({
           path: joinWinPath(currentPath, r.name),
           name: r.name,
+          entryKind: r.kind === "directory" ? "directory" : "file",
           estimatedBytes: r.allocatedBytes ?? r.logicalBytes ?? 0,
           category: r.category,
           safetyHint: r.safetyHint ?? null,
         }))
     : [];
 
-  const eligibleVisibleFiles = visibleFileItems.filter((item) => {
+  const eligibleVisibleItems = visibleSelectableItems.filter((item) => {
     if (item.safetyHint?.safetyClass === "protected") {
       return false;
     }
@@ -266,19 +270,35 @@ export function StorageExplorerTable({
     (sum, f) => sum + f.estimatedBytes,
     0,
   );
+  const selectedHasDirs = selectedFilesList.some(
+    (f) => f.entryKind === "directory",
+  );
+  const selectedAllDirs =
+    selectedFilesList.length > 0 &&
+    selectedFilesList.every((f) => f.entryKind === "directory");
+  const selectedNoun =
+    selectedFilesList.length === 1
+      ? selectedAllDirs
+        ? "folder"
+        : "user file"
+      : selectedAllDirs
+        ? "folders"
+        : selectedHasDirs
+          ? "items"
+          : "user files";
 
   return (
     <div className="space-y-2.5">
       {selectedFilesList.length > 0 ? (
         <div
           role="region"
-          aria-label="Selected files in Explorer"
+          aria-label="Selected items in Explorer"
           className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--color-border-accent)] bg-[var(--color-bg-subtle)] px-3 py-2 text-xs"
         >
           <div className="text-[var(--color-text-primary)]">
             Selected:{" "}
             <strong className="font-mono">{selectedFilesList.length}</strong>{" "}
-            {selectedFilesList.length === 1 ? "user file" : "user files"} &middot;{" "}
+            {selectedNoun} &middot;{" "}
             <strong className="font-mono tabular-nums">
               {formatBytes(selectedTotalBytes, unitSystem)}
             </strong>{" "}
@@ -288,14 +308,14 @@ export function StorageExplorerTable({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {onSelectAllEligibleFiles &&
-            eligibleVisibleFiles.length > selectedFilesList.length ? (
+            eligibleVisibleItems.length > selectedFilesList.length ? (
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => onSelectAllEligibleFiles(visibleFileItems)}
+                onClick={() => onSelectAllEligibleFiles(visibleSelectableItems)}
                 icon={<CheckSquare className="h-3.5 w-3.5" aria-hidden="true" />}
               >
-                Select eligible in folder ({eligibleVisibleFiles.length})
+                Select eligible in folder ({eligibleVisibleItems.length})
               </Button>
             ) : null}
             {onClearFileSelection ? (
@@ -303,9 +323,19 @@ export function StorageExplorerTable({
                 Clear selection
               </Button>
             ) : null}
-            {onRequestDeleteSelectedFiles ? (
+            {onRequestRecycleSelectedFiles ? (
               <Button
                 variant="primary"
+                size="sm"
+                onClick={onRequestRecycleSelectedFiles}
+                icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
+              >
+                Move to Recycle Bin…
+              </Button>
+            ) : null}
+            {onRequestDeleteSelectedFiles ? (
+              <Button
+                variant={onRequestRecycleSelectedFiles ? "secondary" : "primary"}
                 size="sm"
                 onClick={onRequestDeleteSelectedFiles}
                 icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -315,19 +345,19 @@ export function StorageExplorerTable({
             ) : null}
           </div>
         </div>
-      ) : onSelectAllEligibleFiles && eligibleVisibleFiles.length > 1 ? (
+      ) : onSelectAllEligibleFiles && eligibleVisibleItems.length > 1 ? (
         <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--color-text-secondary)]">
           <span>
-            {eligibleVisibleFiles.length.toLocaleString()} verified user files
+            {eligibleVisibleItems.length.toLocaleString()} verified items
             eligible for manual selection in this view
           </span>
           <button
             type="button"
-            onClick={() => onSelectAllEligibleFiles(visibleFileItems)}
+            onClick={() => onSelectAllEligibleFiles(visibleSelectableItems)}
             className="inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--color-accent-text)] hover:underline"
           >
             <CheckSquare className="h-3 w-3" aria-hidden="true" />
-            <span>Select eligible user files ({eligibleVisibleFiles.length})</span>
+            <span>Select eligible items ({eligibleVisibleItems.length})</span>
           </button>
         </div>
       ) : null}
@@ -449,25 +479,26 @@ export function StorageExplorerTable({
               const isFile = row.kind === "file";
               const isSkipped = row.kind === "skipped_entry";
               const isRovingTabStop = index === activeFocusedIndex;
-              const fileTarget: ManualFileSelectionItem | null =
-                isFile && currentPath
+              const entryTarget: ManualFileSelectionItem | null =
+                (isFile || isDirectory) && currentPath
                   ? {
                       path: joinWinPath(currentPath, row.name),
                       name: row.name,
+                      entryKind: isDirectory ? "directory" : "file",
                       estimatedBytes:
                         row.allocatedBytes ?? row.logicalBytes ?? 0,
                       category: row.category,
                       safetyHint: row.safetyHint ?? null,
                     }
                   : null;
-              const filePathKey = fileTarget
-                ? normalizeWinPathKey(fileTarget.path)
+              const entryPathKey = entryTarget
+                ? normalizeWinPathKey(entryTarget.path)
                 : "";
 
               const isStructurallyProtected =
                 row.safetyHint?.safetyClass === "protected";
-              const liveSafety = filePathKey
-                ? liveSafetyByKey?.[filePathKey]
+              const liveSafety = entryPathKey
+                ? liveSafetyByKey?.[entryPathKey]
                 : undefined;
               const isLiveEligible =
                 !isStructurallyProtected &&
@@ -476,18 +507,18 @@ export function StorageExplorerTable({
                 isStructurallyProtected ||
                 liveSafety?.safetyClass === "protected";
               const isChecking =
-                isFile &&
+                (isFile || isDirectory) &&
                 !isProtected &&
                 !liveSafety &&
-                Boolean(filePathKey && checkingSafetyByKey?.[filePathKey]);
+                Boolean(entryPathKey && checkingSafetyByKey?.[entryPathKey]);
 
-              const isFileSelected = Boolean(
+              const isEntrySelected = Boolean(
                 isLiveEligible &&
-                  filePathKey &&
-                  selectedFilesByKey?.[filePathKey],
+                  entryPathKey &&
+                  selectedFilesByKey?.[entryPathKey],
               );
-              const isFileFocused = Boolean(
-                filePathKey && focusedFilePathKey === filePathKey,
+              const isEntryFocused = Boolean(
+                entryPathKey && focusedFilePathKey === entryPathKey,
               );
 
               const safetyStatusLabel = isProtected
@@ -501,10 +532,11 @@ export function StorageExplorerTable({
                   );
 
               const focusTarget: FocusedFileInspectionTarget | null =
-                fileTarget
+                entryTarget
                   ? {
-                      path: fileTarget.path,
+                      path: entryTarget.path,
                       name: row.name,
+                      entryKind: entryTarget.entryKind,
                       allocatedBytes:
                         row.allocatedBytes ?? row.logicalBytes ?? 0,
                       logicalBytes:
@@ -538,10 +570,10 @@ export function StorageExplorerTable({
                 } else if (ev.key === "End") {
                   ev.preventDefault();
                   moveRowFocus(items.length - 1);
-                } else if (ev.key === " " && fileTarget !== null) {
+                } else if (ev.key === " " && entryTarget !== null) {
                   ev.preventDefault();
                   if (isLiveEligible && onToggleFileSelection) {
-                    onToggleFileSelection(fileTarget);
+                    onToggleFileSelection(entryTarget);
                   } else if (focusTarget && onFocusFile) {
                     onFocusFile(focusTarget);
                   }
@@ -555,15 +587,20 @@ export function StorageExplorerTable({
                   onFocusFile(focusTarget);
                 } else if (
                   ev.key === "Delete" &&
-                  onRequestDeleteSelectedFiles &&
                   selectedFilesList.length > 0
                 ) {
                   ev.preventDefault();
-                  onRequestDeleteSelectedFiles();
+                  if (ev.shiftKey && onRequestDeleteSelectedFiles) {
+                    onRequestDeleteSelectedFiles();
+                  } else if (onRequestRecycleSelectedFiles) {
+                    onRequestRecycleSelectedFiles();
+                  } else if (onRequestDeleteSelectedFiles) {
+                    onRequestDeleteSelectedFiles();
+                  }
                 } else if (
                   (ev.key === "ContextMenu" ||
                     (ev.shiftKey && ev.key === "F10")) &&
-                  fileTarget !== null &&
+                  entryTarget !== null &&
                   onOpenFileContextMenu
                 ) {
                   ev.preventDefault();
@@ -571,7 +608,7 @@ export function StorageExplorerTable({
                   onOpenFileContextMenu(
                     rect.left + 28,
                     rect.bottom + 4,
-                    fileTarget,
+                    entryTarget,
                   );
                 } else if (
                   (ev.key === "ArrowRight" || ev.key === "Enter") &&
@@ -599,11 +636,11 @@ export function StorageExplorerTable({
                 <tr
                   key={row.key}
                   data-highlighted={isHighlighted ? "true" : undefined}
-                  data-selected={isFileSelected ? "true" : undefined}
+                  data-selected={isEntrySelected ? "true" : undefined}
                   onMouseEnter={() => onHighlightKey(row.key)}
                   onMouseLeave={() => onHighlightKey(null)}
                   onClick={(ev) => {
-                    if (!fileTarget) {
+                    if (!entryTarget) {
                       return;
                     }
                     if (
@@ -612,27 +649,27 @@ export function StorageExplorerTable({
                       onSelectFileRange
                     ) {
                       ev.preventDefault();
-                      onSelectFileRange(visibleFileItems, fileTarget);
+                      onSelectFileRange(visibleSelectableItems, entryTarget);
                     } else if (
                       (ev.ctrlKey || ev.metaKey) &&
                       isLiveEligible &&
                       onToggleFileSelection
                     ) {
                       ev.preventDefault();
-                      onToggleFileSelection(fileTarget);
-                    } else if (focusTarget && onFocusFile) {
+                      onToggleFileSelection(entryTarget);
+                    } else if (isFile && focusTarget && onFocusFile) {
                       onFocusFile(focusTarget);
                     }
                   }}
                   onContextMenu={(ev) => {
-                    if (!fileTarget || !onOpenFileContextMenu) {
+                    if (!entryTarget || !onOpenFileContextMenu) {
                       return;
                     }
                     ev.preventDefault();
-                    onOpenFileContextMenu(ev.clientX, ev.clientY, fileTarget);
+                    onOpenFileContextMenu(ev.clientX, ev.clientY, entryTarget);
                   }}
                   className={`transition-colors ${
-                    isFileSelected || isFileFocused
+                    isEntrySelected || isEntryFocused
                       ? "bg-[var(--color-accent-soft)] ring-1 ring-inset ring-[var(--color-border-accent)]"
                       : isHighlighted
                         ? "bg-[var(--color-accent-soft)]/75 ring-1 ring-inset ring-[var(--color-border-accent)]"
@@ -644,49 +681,82 @@ export function StorageExplorerTable({
                   {/* Name cell */}
                   <td className="max-w-[290px] px-3 py-2">
                     {isDirectory && row.dirId !== null ? (
-                      <button
-                        ref={(el) => {
-                          rowRefs.current[index] = el;
-                        }}
-                        type="button"
-                        tabIndex={isRovingTabStop ? 0 : -1}
-                        disabled={isLoading}
-                        onFocus={() => {
-                          setFocusedIndex(index);
-                          onHighlightKey(row.key);
-                        }}
-                        onKeyDown={handleRowKeyDown}
-                        onClick={() => onOpenDirectory(row.dirId!)}
-                        className="group flex w-full min-w-0 items-center gap-2 rounded px-1 py-0.5 text-left font-medium text-[var(--color-text-primary)] hover:text-[var(--color-accent)] disabled:opacity-60"
-                      >
-                        <Folder
-                          className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]"
-                          aria-hidden="true"
-                        />
-                        <span className="truncate">{row.name}</span>
-                        {row.skippedCount > 0 ? (
-                          <Badge variant="warning">
-                            {row.skippedCount.toLocaleString()} skipped
-                          </Badge>
-                        ) : null}
-                        <ChevronRight
-                          className="ml-auto h-3.5 w-3.5 shrink-0 opacity-60 group-hover:translate-x-0.5 group-hover:opacity-100"
-                          aria-hidden="true"
-                        />
-                      </button>
+                      <div className="flex min-w-0 items-center gap-2">
+                        {isLiveEligible &&
+                        entryTarget &&
+                        onToggleFileSelection ? (
+                          <input
+                            type="checkbox"
+                            checked={isEntrySelected}
+                            onClick={(ev) => ev.stopPropagation()}
+                            onChange={() => onToggleFileSelection(entryTarget)}
+                            aria-label={`Select folder ${row.name} (${entryTarget.path})`}
+                            className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--color-accent)]"
+                          />
+                        ) : isProtected ? (
+                          <span
+                            title={safetyStatusLabel}
+                            aria-label={safetyStatusLabel}
+                            className="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[var(--color-text-muted)]"
+                          >
+                            <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                          </span>
+                        ) : (
+                          <span className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        )}
+
+                        <button
+                          ref={(el) => {
+                            rowRefs.current[index] = el;
+                          }}
+                          type="button"
+                          tabIndex={isRovingTabStop ? 0 : -1}
+                          disabled={isLoading}
+                          onFocus={() => {
+                            setFocusedIndex(index);
+                            onHighlightKey(row.key);
+                          }}
+                          onKeyDown={handleRowKeyDown}
+                          onClick={(ev) => {
+                            if (
+                              (ev.ctrlKey || ev.metaKey || ev.shiftKey) &&
+                              isLiveEligible
+                            ) {
+                              return;
+                            }
+                            onOpenDirectory(row.dirId!);
+                          }}
+                          className="group flex w-full min-w-0 items-center gap-2 rounded px-1 py-0.5 text-left font-medium text-[var(--color-text-primary)] hover:text-[var(--color-accent)] disabled:opacity-60"
+                        >
+                          <Folder
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate">{row.name}</span>
+                          {row.skippedCount > 0 ? (
+                            <Badge variant="warning">
+                              {row.skippedCount.toLocaleString()} skipped
+                            </Badge>
+                          ) : null}
+                          <ChevronRight
+                            className="ml-auto h-3.5 w-3.5 shrink-0 opacity-60 group-hover:translate-x-0.5 group-hover:opacity-100"
+                            aria-hidden="true"
+                          />
+                        </button>
+                      </div>
                     ) : (
                       <div className="flex min-w-0 items-center gap-2">
                         {/* Leading slot: Checkbox ONLY after live backend verification; Lock/Spinner/Shield otherwise! */}
                         {isFile ? (
                           isLiveEligible &&
-                          fileTarget &&
+                          entryTarget &&
                           onToggleFileSelection ? (
                             <input
                               type="checkbox"
-                              checked={isFileSelected}
+                              checked={isEntrySelected}
                               onClick={(ev) => ev.stopPropagation()}
-                              onChange={() => onToggleFileSelection(fileTarget)}
-                              aria-label={`Select ${row.name} (${fileTarget.path})`}
+                              onChange={() => onToggleFileSelection(entryTarget)}
+                              aria-label={`Select ${row.name} (${entryTarget.path})`}
                               className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--color-accent)]"
                             />
                           ) : isProtected ? (
@@ -788,7 +858,22 @@ export function StorageExplorerTable({
                   {/* Safety / Type cell */}
                   <td className="hidden whitespace-nowrap px-2.5 py-2 text-[11px] text-[var(--color-text-secondary)] sm:table-cell">
                     {row.kind === "directory" ? (
-                      "Folder"
+                      <div className="flex flex-col items-start gap-0.5">
+                        {isProtected ? (
+                          <span className="inline-flex items-center gap-1 font-medium text-[var(--color-text-secondary)]">
+                            <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>Protected</span>
+                          </span>
+                        ) : isLiveEligible ? (
+                          <span className="text-[var(--color-text-primary)]">
+                            {liveSafety?.reasonCode === "standalone_portable_app"
+                              ? "Standalone app"
+                              : "User folder"}
+                          </span>
+                        ) : (
+                          <span>Folder</span>
+                        )}
+                      </div>
                     ) : row.kind === "skipped_entry" ? (
                       <Badge variant="warning">
                         {formatSkipReasonBadge(row.skipReason)}

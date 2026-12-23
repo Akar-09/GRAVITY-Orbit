@@ -4,6 +4,8 @@ import {
   FolderOpen,
   Loader2,
   Lock,
+  PackageX,
+  RotateCcw,
   ShieldAlert,
   Trash2,
 } from "lucide-react";
@@ -11,23 +13,30 @@ import { useExplorerStore } from "../explorer/explorerStore";
 import { useSettingsStore } from "../settings/settingsStore";
 import { formatBytes } from "../../services/format/bytes";
 import { resolvePlatformProfile } from "../../services/platform/platform";
+import type { InstalledAppEntry } from "../../types/installedApps";
 import type { UnitSystem } from "../../types/settings";
 import type { FileContextMenuState } from "./manualDeleteStore";
 
 export interface FileContextMenuProps {
   readonly menu: FileContextMenuState | null;
   readonly unitSystem: UnitSystem;
+  readonly matchedInstalledApp?: InstalledAppEntry | null | undefined;
+  readonly onMoveToRecycleBin?: (() => void) | undefined;
   readonly onDeletePermanently: () => void;
+  readonly onUninstallApp?: ((entry: InstalledAppEntry) => void) | undefined;
   readonly onClose: () => void;
 }
 
-const MENU_WIDTH_PX = 292;
-const MENU_ESTIMATED_HEIGHT_PX = 212;
+const MENU_WIDTH_PX = 306;
+const MENU_ESTIMATED_HEIGHT_PX = 264;
 
 export function FileContextMenu({
   menu,
   unitSystem,
+  matchedInstalledApp = null,
+  onMoveToRecycleBin,
   onDeletePermanently,
+  onUninstallApp,
   onClose,
 }: FileContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -95,9 +104,10 @@ export function FileContextMenu({
   );
 
   const count = menu.targetFiles.length;
-  const singleFile = count === 1 ? menu.targetFiles[0] : undefined;
+  const singleItem = count === 1 ? menu.targetFiles[0] : undefined;
+  const singleIsDir = singleItem?.entryKind === "directory";
   const inspection = menu.inspection;
-  const canShowDelete = Boolean(
+  const canShowRemove = Boolean(
     inspection && inspection.removableCount > 0 && inspection.sessionId,
   );
   const firstTarget = inspection?.targets[0];
@@ -109,7 +119,10 @@ export function FileContextMenu({
   const blockedMessage = !platformProfile.supportsVerifiedManualDelete
     ? platformProfile.destructiveReadOnlyReason
     : inspection && inspection.removableCount === 0
-      ? (firstTarget?.blockMessage ?? "This file can't be deleted in GRAVITY.")
+      ? (firstTarget?.blockMessage ??
+        (singleIsDir
+          ? "This folder can't be removed in GRAVITY."
+          : "This file can't be deleted in GRAVITY."))
       : (menu.error?.message ?? null);
 
   const handleMenuKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
@@ -140,8 +153,8 @@ export function FileContextMenu({
   };
 
   const handleShowInExplorer = () => {
-    if (singleFile) {
-      void showInExplorer(menu.volumeId, singleFile.path, true);
+    if (singleItem) {
+      void showInExplorer(menu.volumeId, singleItem.path, !singleIsDir);
     }
     onClose();
   };
@@ -153,12 +166,13 @@ export function FileContextMenu({
   };
 
   itemRefs.current = [];
+  let nextRefIdx = 0;
 
   return (
     <div
       ref={menuRef}
       role="menu"
-      aria-label="File actions"
+      aria-label={singleIsDir ? "Folder actions" : "File actions"}
       onKeyDown={handleMenuKeyDown}
       onContextMenu={(ev) => ev.preventDefault()}
       style={{
@@ -172,10 +186,10 @@ export function FileContextMenu({
       <div className="border-b border-[var(--color-border-subtle)] px-3 py-1.5">
         <div className="truncate font-semibold text-[var(--color-text-primary)]">
           {count === 1
-            ? singleFile?.name
-            : `${count.toLocaleString()} files selected`}
+            ? singleItem?.name
+            : `${count.toLocaleString()} items selected`}
         </div>
-        {canShowDelete && inspection ? (
+        {canShowRemove && inspection ? (
           <div className="mt-0.5 font-mono text-[11px] text-[var(--color-text-secondary)] tabular-nums">
             {formatBytes(inspection.totalEstimatedBytes, unitSystem)} estimated
             {inspection.blockedCount > 0
@@ -200,60 +214,127 @@ export function FileContextMenu({
               className="h-3.5 w-3.5 animate-spin text-[var(--color-accent-text)]"
               aria-hidden="true"
             />
-            <span>Checking file safety…</span>
+            <span>Checking safety…</span>
           </div>
-        ) : canShowDelete ? (
-          <button
-            ref={(el) => {
-              itemRefs.current[0] = el;
-            }}
-            type="button"
-            role="menuitem"
-            onClick={onDeletePermanently}
-            className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left font-medium text-[var(--color-text-primary)] hover:bg-[var(--color-accent-soft)] focus-visible:bg-[var(--color-accent-soft)] focus-visible:outline-none"
-          >
-            <span className="inline-flex items-center gap-2">
-              <Trash2
-                className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent-text)]"
-                aria-hidden="true"
-              />
-              <span>Delete permanently…</span>
-            </span>
-            {inspection && inspection.removableCount > 1 ? (
-              <span className="rounded bg-[var(--color-accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--color-accent-text)]">
-                {inspection.removableCount}
-              </span>
+        ) : canShowRemove ? (
+          <>
+            {onMoveToRecycleBin ? (
+              <button
+                ref={(el) => {
+                  itemRefs.current[nextRefIdx++] = el;
+                }}
+                type="button"
+                role="menuitem"
+                onClick={onMoveToRecycleBin}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left font-medium text-[var(--color-text-primary)] hover:bg-[var(--color-accent-soft)] focus-visible:bg-[var(--color-accent-soft)] focus-visible:outline-none"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <RotateCcw
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent-text)]"
+                    aria-hidden="true"
+                  />
+                  <span>Move to Recycle Bin…</span>
+                </span>
+                {inspection && inspection.removableCount > 1 ? (
+                  <span className="rounded bg-[var(--color-accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--color-accent-text)]">
+                    {inspection.removableCount}
+                  </span>
+                ) : null}
+              </button>
             ) : null}
-          </button>
-        ) : blockedMessage ? (
-          <div
-            role="note"
-            className="space-y-0.5 border-b border-[var(--color-border-subtle)] px-3 py-2 text-[11px]"
-          >
-            <div className="flex items-center gap-1.5 font-semibold text-[var(--color-text-primary)]">
-              {isProtectedBlock ? (
-                <Lock
-                  className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-secondary)]"
-                  aria-hidden="true"
-                />
-              ) : (
-                <ShieldAlert
+
+            <button
+              ref={(el) => {
+                itemRefs.current[nextRefIdx++] = el;
+              }}
+              type="button"
+              role="menuitem"
+              onClick={onDeletePermanently}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-elevated)] hover:text-[var(--color-text-primary)] focus-visible:bg-[var(--color-bg-elevated)] focus-visible:outline-none"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Trash2
                   className="h-3.5 w-3.5 shrink-0 text-[var(--color-warning)]"
                   aria-hidden="true"
                 />
-              )}
-              <span>This file can&rsquo;t be deleted in GRAVITY.</span>
-            </div>
-            <p className="leading-snug text-[var(--color-text-secondary)]">
-              {blockedMessage}
-            </p>
-          </div>
-        ) : null}
+                <span>Delete permanently…</span>
+              </span>
+              {inspection && inspection.removableCount > 1 ? (
+                <span className="rounded bg-[var(--color-bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--color-text-secondary)]">
+                  {inspection.removableCount}
+                </span>
+              ) : null}
+            </button>
+          </>
+        ) : (
+          <>
+            {matchedInstalledApp &&
+            matchedInstalledApp.canUninstall &&
+            onUninstallApp ? (
+              <button
+                ref={(el) => {
+                  itemRefs.current[nextRefIdx++] = el;
+                }}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onClose();
+                  onUninstallApp(matchedInstalledApp);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left font-medium text-[var(--color-text-primary)] hover:bg-[var(--color-accent-soft)] focus-visible:bg-[var(--color-accent-soft)] focus-visible:outline-none"
+              >
+                <PackageX
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent-text)]"
+                  aria-hidden="true"
+                />
+                <span className="truncate">
+                  {matchedInstalledApp.actionLabel} ({matchedInstalledApp.displayName})…
+                </span>
+              </button>
+            ) : null}
 
-        {singleFile ? (
+            {blockedMessage ? (
+              <div
+                role="note"
+                className="space-y-0.5 border-b border-[var(--color-border-subtle)] px-3 py-2 text-[11px]"
+              >
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--color-text-primary)]">
+                  {isProtectedBlock ? (
+                    <Lock
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-secondary)]"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <ShieldAlert
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--color-warning)]"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>
+                    {singleIsDir
+                      ? "This folder can't be removed in GRAVITY."
+                      : "This file can't be deleted in GRAVITY."}
+                  </span>
+                </div>
+                <p className="leading-snug text-[var(--color-text-secondary)]">
+                  {blockedMessage}
+                </p>
+                {matchedInstalledApp &&
+                !matchedInstalledApp.canUninstall &&
+                matchedInstalledApp.uninstallUnavailableReason ? (
+                  <p className="pt-0.5 leading-snug text-[var(--color-warning)]">
+                    {matchedInstalledApp.uninstallUnavailableReason}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+          </>
+        )}
+
+        {singleItem ? (
           <button
             ref={(el) => {
-              itemRefs.current[1] = el;
+              itemRefs.current[nextRefIdx++] = el;
             }}
             type="button"
             role="menuitem"
@@ -270,7 +351,7 @@ export function FileContextMenu({
 
         <button
           ref={(el) => {
-            itemRefs.current[2] = el;
+            itemRefs.current[nextRefIdx++] = el;
           }}
           type="button"
           role="menuitem"

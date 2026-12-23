@@ -1,6 +1,7 @@
 pub mod ai_provider;
 pub mod cleanup_fs;
 pub mod fs_reader;
+pub mod installed_apps;
 pub mod instance;
 pub mod linux_drives;
 pub mod macos_drives;
@@ -22,6 +23,8 @@ pub mod windows_drives;
 #[cfg(windows)]
 pub mod windows_fs;
 #[cfg(windows)]
+pub mod windows_installed_apps;
+#[cfg(windows)]
 pub mod windows_instance;
 #[cfg(windows)]
 pub mod windows_safety_env;
@@ -34,9 +37,15 @@ pub use ai_provider::{
 };
 pub use cleanup_fs::{
     CleanupChildEntry, CleanupFsError, CleanupFsOps, CleanupNodeProbe, ResolvedCanonicalPaths,
-    VerifiedMoveEntryKind, VerifiedMoveOutcome, VerifiedMoveTarget, VerifiedRegularFileTarget,
+    VerifiedDirectoryTarget, VerifiedMoveEntryKind, VerifiedMoveOutcome, VerifiedMoveTarget,
+    VerifiedRecycleTarget, VerifiedRegularFileTarget,
 };
 pub use fs_reader::FsEntryReader;
+pub use installed_apps::{
+    DirectUninstallExecutionOutcome, DirectUninstallPlan, InstalledAppProvider,
+    LauncherHandoffError, ProtocolHandlerStatus, RawInstalledInventory, RawLauncherGameRecord,
+    RawRegistryUninstallRecord, UnsupportedInstalledAppProvider,
+};
 pub use instance::{
     ActivateExistingCallback, InstanceInitOutcome, NoopSingleInstanceHandle,
     ShutdownExistingCallback, SingleInstanceHandle,
@@ -75,6 +84,8 @@ pub use windows_cleanup_fs::WindowsCleanupFs;
 pub use windows_drives::WindowsDriveProvider;
 #[cfg(windows)]
 pub use windows_fs::WindowsFsEntryReader;
+#[cfg(windows)]
+pub use windows_installed_apps::WindowsInstalledAppProvider;
 #[cfg(windows)]
 pub use windows_instance::{
     report_fatal_single_instance_failure, WindowsSingleInstance, DEFAULT_INSTANCE_KEY,

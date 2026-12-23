@@ -236,6 +236,8 @@ export interface QuarantineVaultStatus {
   readonly activeQuarantinedBytes: number;
 }
 
+export type ManualRemovalMode = "recycle_bin" | "permanent_delete";
+
 export type DeleteItemSkipReason =
   | "directory_not_allowed"
   | "multiple_hard_links"
@@ -248,6 +250,7 @@ export type DeleteItemSkipReason =
   | "gravity_data_protected"
   | "protected_or_invalid_path"
   | "unverified_identity"
+  | "recycle_bin_unavailable"
   | "cancelled"
   | "io_error";
 
@@ -260,6 +263,7 @@ export type FileSafetyClass =
 export type FileSafetyReasonCode =
   | "documented_temp_rule"
   | "approved_user_location"
+  | "standalone_portable_app"
   | "windows_os_or_boot"
   | "paging_or_hibernation_file"
   | "system_volume_metadata"
@@ -273,6 +277,7 @@ export type FileSafetyReasonCode =
   | "locked_or_in_use"
   | "multiple_hard_links"
   | "reparse_or_symlink"
+  | "contains_protected_items"
   | "cloud_placeholder"
   | "directory_not_allowed"
   | "permission_denied"
@@ -287,8 +292,10 @@ export interface FileSafetyInspectionItem {
   readonly requestedPath: string;
   readonly normalizedPathKey: string;
   readonly canonicalPath: string | null;
+  readonly entryKind?: CleanupEntryKind | undefined;
   readonly safetyClass: FileSafetyClass;
   readonly reasonCode: FileSafetyReasonCode;
+  readonly canRecycle?: boolean | undefined;
   readonly canManualDelete: boolean;
   readonly canAutoCleanup: boolean;
   readonly canQuarantine: boolean;
@@ -322,6 +329,7 @@ export type ManualDeleteBlockReason =
   | "malformed_or_alias_path"
   | "directory_not_allowed"
   | "reparse_or_symlink"
+  | "contains_protected_items"
   | "cloud_placeholder"
   | "not_found"
   | "outside_volume"
@@ -333,6 +341,8 @@ export interface ManualDeleteTargetInspection {
   readonly targetId: string;
   readonly name: string;
   readonly path: string;
+  readonly entryKind?: CleanupEntryKind | undefined;
+  readonly itemCount?: number | undefined;
   readonly logicalBytes: number;
   readonly allocatedBytes: number;
   readonly canRemove: boolean;
@@ -352,6 +362,7 @@ export interface ManualDeleteInspectionSummary {
   readonly volumeId: string;
   readonly driveDisplayName: string;
   readonly mountPoint: string;
+  readonly removalMode?: ManualRemovalMode | undefined;
   readonly targets: readonly ManualDeleteTargetInspection[];
   readonly eligibleTargets?: readonly ManualDeleteTargetInspection[] | undefined;
   readonly excludedTargets?: readonly ManualDeleteTargetInspection[] | undefined;
@@ -366,6 +377,7 @@ export interface DeletedFileOutcome {
   readonly candidateId: string;
   readonly name: string;
   readonly path: string;
+  readonly entryKind?: CleanupEntryKind | undefined;
   readonly deleted: boolean;
   readonly logicalBytes: number;
   readonly allocatedBytes: number;
@@ -378,6 +390,9 @@ export interface PermanentDeleteReport {
   readonly volumeId: string;
   readonly driveDisplayName: string;
   readonly mountPoint: string;
+  readonly removalMode?: ManualRemovalMode | undefined;
+  readonly isStableVolumeId?: boolean | undefined;
+  readonly recycleBinUnavailablePaths?: readonly string[] | undefined;
   readonly startedAt: string;
   readonly finishedAt: string;
   readonly status: CleanupBatchStatus;

@@ -1,3 +1,4 @@
+pub mod apps;
 pub mod cleanup;
 pub mod commands;
 pub mod db;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 
 use tauri::{Emitter, Manager};
 
+use crate::apps::AppUninstallCoordinator;
 use crate::cleanup::{CleanupCoordinator, CleanupCoordinatorDeps};
 use crate::db::Database;
 use crate::domain::monitoring::OpenVolumeEventPayload;
@@ -32,17 +34,20 @@ use crate::platform::UnsupportedSecretStore;
 #[cfg(windows)]
 use crate::platform::{
     report_fatal_single_instance_failure, InstanceInitOutcome, WindowsCleanupFs,
-    WindowsDpapiSecretStore, WindowsDriveProvider, WindowsFsEntryReader, WindowsSingleInstance,
-    WindowsTrayHost, WindowsWinHttpAiClient, DEFAULT_INSTANCE_KEY,
+    WindowsDpapiSecretStore, WindowsDriveProvider, WindowsFsEntryReader,
+    WindowsInstalledAppProvider, WindowsSafetyEnvProvider, WindowsSingleInstance, WindowsTrayHost,
+    WindowsWinHttpAiClient, DEFAULT_INSTANCE_KEY,
 };
 #[cfg(unix)]
 use crate::platform::{
-    InstanceInitOutcome, UnixAiHttpClient, UnixCleanupFs, UnixFsEntryReader, UnixSingleInstance,
-    UnixTauriTrayHost, DEFAULT_UNIX_INSTANCE_KEY,
+    InstanceInitOutcome, UnixAiHttpClient, UnixCleanupFs, UnixFsEntryReader, UnixSafetyEnvProvider,
+    UnixSingleInstance, UnixTauriTrayHost, UnsupportedInstalledAppProvider,
+    DEFAULT_UNIX_INSTANCE_KEY,
 };
 #[cfg(not(any(windows, unix)))]
 use crate::platform::{
-    NoopSingleInstanceHandle, UnsupportedAiProviderClient, UnsupportedSecretStore,
+    NoopSingleInstanceHandle, StaticSafetyEnvProvider, UnsupportedAiProviderClient,
+    UnsupportedInstalledAppProvider, UnsupportedSecretStore,
 };
 use crate::platform::{SingleInstanceHandle, TrayAction, TrayBridge};
 use crate::scanner::ScanCoordinator;
@@ -389,7 +394,7 @@ pub fn run() {
             logger.info(
                 "startup",
                 &format!(
-                    "Initializing GRAVITY v1.3.0 backend (v{}, os={}, data_dir={}).",
+                    "Initializing GRAVITY v{} backend (os={}, data_dir={}).",
                     env!("CARGO_PKG_VERSION"),
                     std::env::consts::OS,
                     local_data_dir.display()
@@ -451,6 +456,38 @@ pub fn run() {
                 app_local_data_dir: local_data_dir.clone(),
                 logger: Arc::clone(&logger),
             });
+
+            #[cfg(windows)]
+            let installed_app_provider: Arc<dyn crate::platform::InstalledAppProvider> =
+                Arc::new(WindowsInstalledAppProvider::new());
+            #[cfg(not(windows))]
+            let installed_app_provider: Arc<dyn crate::platform::InstalledAppProvider> =
+                Arc::new(UnsupportedInstalledAppProvider);
+
+            #[cfg(windows)]
+            let app_safety_env: Arc<dyn crate::platform::SafetyEnvironmentProvider> =
+                Arc::new(WindowsSafetyEnvProvider::new());
+            #[cfg(unix)]
+            let app_safety_env: Arc<dyn crate::platform::SafetyEnvironmentProvider> =
+                Arc::new(UnixSafetyEnvProvider::new());
+            #[cfg(not(any(windows, unix)))]
+            let app_safety_env: Arc<dyn crate::platform::SafetyEnvironmentProvider> =
+                Arc::new(StaticSafetyEnvProvider::new(Default::default()));
+
+            let apps = Arc::new(AppUninstallCoordinator::new(
+                installed_app_provider,
+                Arc::clone(&drive_provider),
+                Arc::clone(&scanner),
+                Arc::clone(&db),
+                app_safety_env,
+                local_data_dir.clone(),
+                Arc::clone(&logger),
+            ));
+
+            let apps_for_cleanup = Arc::clone(&apps);
+            cleanup.set_registered_app_dirs_provider(Arc::new(move || {
+                apps_for_cleanup.verified_installed_app_dirs()
+            }));
 
             #[cfg(windows)]
             let secret_store: Arc<dyn crate::platform::SecretStore> =
@@ -629,6 +666,7 @@ pub fn run() {
                 scanner,
                 monitor,
                 cleanup,
+                apps,
                 summary,
                 Arc::clone(&guard_for_setup),
                 logger,
@@ -705,6 +743,13 @@ pub fn run() {
             commands::explorer::get_explorer_listing,
             commands::explorer::get_largest_files,
             commands::explorer::show_in_explorer,
+            commands::installed_apps::list_installed_apps,
+            commands::installed_apps::get_active_uninstall_session,
+            commands::installed_apps::start_uninstall_handoff,
+            commands::installed_apps::retry_uninstall_handoff,
+            commands::installed_apps::bind_uninstall_rescan,
+            commands::installed_apps::complete_uninstall_measurement,
+            commands::installed_apps::cancel_uninstall_session,
             commands::detective::list_volume_snapshots,
             commands::detective::save_scan_snapshot,
             commands::detective::set_baseline_snapshot,

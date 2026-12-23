@@ -2,6 +2,12 @@ import { useEffect, useRef } from "react";
 import { Power, TriangleAlert } from "lucide-react";
 import { AppShell } from "./components/layout/AppShell";
 import { Button } from "./components/ui/Button";
+import {
+  findMatchingInstalledAppForPath,
+  useInstalledAppsStore,
+} from "./features/apps/installedAppsStore";
+import { UninstallReviewModal } from "./features/apps/UninstallReviewModal";
+import { UninstallTrackingBanner } from "./features/apps/UninstallTrackingBanner";
 import { useCleanupStore } from "./features/cleanup/cleanupStore";
 import { FileContextMenu } from "./features/cleanup/FileContextMenu";
 import { ManualDeleteModal } from "./features/cleanup/ManualDeleteModal";
@@ -64,6 +70,7 @@ export function App() {
 
   const activeScan = useScanStore((s) => s.activeScan);
   const finishedScanIds = useScanStore((s) => s.finishedScanIds);
+  const finishedSummariesById = useScanStore((s) => s.finishedSummariesById);
   const usableSummariesByVolume = useScanStore(
     (s) => s.usableSummariesByVolume,
   );
@@ -192,6 +199,7 @@ export function App() {
   const manualMixedNotice = useManualDeleteStore((s) => s.mixedSelectionNotice);
   const isManualDeleting = useManualDeleteStore((s) => s.isDeleting);
   const manualDeleteReport = useManualDeleteStore((s) => s.lastReport);
+  const manualRemovalRescan = useManualDeleteStore((s) => s.removalRescan);
   const manualDeleteError = useManualDeleteStore((s) => s.error);
   const focusFileForInspection = useManualDeleteStore(
     (s) => s.focusFileForInspection,
@@ -211,16 +219,62 @@ export function App() {
   const openManualConfirmFromMenu = useManualDeleteStore(
     (s) => s.openConfirmationFromContextMenu,
   );
+  const openManualConfirmForPaths = useManualDeleteStore(
+    (s) => s.openConfirmationForPaths,
+  );
   const cancelManualConfirmation = useManualDeleteStore(
     (s) => s.cancelConfirmation,
   );
   const executeConfirmedManualDelete = useManualDeleteStore(
     (s) => s.executeConfirmedDelete,
   );
+  const beginPostRemovalRescan = useManualDeleteStore(
+    (s) => s.beginPostRemovalRescan,
+  );
+  const handleObservedRemovalScan = useManualDeleteStore(
+    (s) => s.handleObservedRemovalScanResult,
+  );
   const dismissManualDeleteReport = useManualDeleteStore(
     (s) => s.dismissReport,
   );
   const dismissManualDeleteError = useManualDeleteStore((s) => s.dismissError);
+
+  const installedAppEntries = useInstalledAppsStore((s) => s.entries);
+  const uninstallReviewEntry = useInstalledAppsStore((s) => s.reviewingEntry);
+  const activeUninstallSession = useInstalledAppsStore((s) => s.activeSession);
+  const isStartingUninstallHandoff = useInstalledAppsStore(
+    (s) => s.isStartingHandoff,
+  );
+  const isRetryingUninstallHandoff = useInstalledAppsStore(
+    (s) => s.isRetryingHandoff,
+  );
+  const isCompletingUninstallMeasurement = useInstalledAppsStore(
+    (s) => s.isCompletingMeasurement,
+  );
+  const uninstallRescanWait = useInstalledAppsStore((s) => s.rescanWait);
+  const uninstallSessionError = useInstalledAppsStore((s) => s.sessionError);
+  const loadInstalledApps = useInstalledAppsStore((s) => s.loadInstalledApps);
+  const syncActiveUninstallSession = useInstalledAppsStore(
+    (s) => s.syncActiveSession,
+  );
+  const openUninstallReview = useInstalledAppsStore((s) => s.openReview);
+  const closeUninstallReview = useInstalledAppsStore((s) => s.closeReview);
+  const confirmAndStartUninstallHandoff = useInstalledAppsStore(
+    (s) => s.confirmAndStartHandoff,
+  );
+  const retryUninstallHandoff = useInstalledAppsStore((s) => s.retryHandoff);
+  const beginDoneUninstallRescan = useInstalledAppsStore(
+    (s) => s.beginDoneRescan,
+  );
+  const handleObservedUninstallScan = useInstalledAppsStore(
+    (s) => s.handleObservedScanResult,
+  );
+  const cancelUninstallTracking = useInstalledAppsStore(
+    (s) => s.cancelTracking,
+  );
+  const dismissMeasuredUninstallSession = useInstalledAppsStore(
+    (s) => s.dismissMeasuredSession,
+  );
 
   const summaryViewsByVolume = useSummaryStore((s) => s.viewsByVolume);
   const aiProviderStatus = useSummaryStore((s) => s.providerStatus);
@@ -244,6 +298,7 @@ export function App() {
     void loadVolumes();
     void loadMonitoringStatus();
     void loadAiProviderStatus();
+    void syncActiveUninstallSession();
 
     let unlistenScan: (() => void) | undefined;
     let unlistenMonitor: (() => void) | undefined;
@@ -287,6 +342,7 @@ export function App() {
     loadVolumes,
     loadMonitoringStatus,
     loadAiProviderStatus,
+    syncActiveUninstallSession,
     initScanEvents,
     initMonitoringEvents,
     refreshActiveVolume,
@@ -404,12 +460,106 @@ export function App() {
     if (selectedVolumeId !== null && didLiveScanFinish) {
       void loadSnapshotsForVolume(selectedVolumeId);
       void setHistoryRange(useDriveStore.getState().historyRange);
+      if (platformProfile.supportsWindowsAppUninstall) {
+        void loadInstalledApps();
+      }
     }
   }, [
     selectedVolumeId,
     latestScanId,
     didLiveScanFinish,
+    platformProfile.supportsWindowsAppUninstall,
+    loadInstalledApps,
     loadSnapshotsForVolume,
+    setHistoryRange,
+  ]);
+
+  // Complete tracked uninstall measurement ONLY when the exact bound scan ID for the tracked
+  // volume finishes (never forwarding an earlier completed scan while scanId is still pending).
+  const trackedRescanVolumeId = uninstallRescanWait?.volumeId ?? null;
+  const trackedRescanScanId = uninstallRescanWait?.scanId ?? null;
+  const trackedRescanAttempt =
+    trackedRescanVolumeId !== null && trackedRescanScanId !== null
+      ? (finishedSummariesById[trackedRescanScanId] ??
+        (lastAttemptByVolume[trackedRescanVolumeId]?.scanId ===
+        trackedRescanScanId
+          ? lastAttemptByVolume[trackedRescanVolumeId]
+          : null))
+      : null;
+  const trackedRescanFinished =
+    trackedRescanAttempt !== null &&
+    trackedRescanAttempt.volumeId === trackedRescanVolumeId &&
+    trackedRescanAttempt.scanId === trackedRescanScanId &&
+    Boolean(finishedScanIds[trackedRescanAttempt.scanId]);
+  useEffect(() => {
+    if (
+      uninstallRescanWait !== null &&
+      uninstallRescanWait.scanId !== null &&
+      trackedRescanAttempt !== null &&
+      trackedRescanFinished
+    ) {
+      void handleObservedUninstallScan(trackedRescanAttempt, async () => {
+        await refreshActiveVolume();
+        void loadInstalledApps();
+        void setHistoryRange(useDriveStore.getState().historyRange);
+      });
+    }
+  }, [
+    uninstallRescanWait,
+    trackedRescanAttempt,
+    trackedRescanFinished,
+    handleObservedUninstallScan,
+    refreshActiveVolume,
+    loadInstalledApps,
+    setHistoryRange,
+  ]);
+
+  // Complete post-manual-removal fresh rescan ONLY when the exact bound scan ID finishes
+  // (reusing the exact same anti-stale-scan guard as uninstall rescanning).
+  const removalRescanVolId =
+    manualRemovalRescan?.status === "rescanning"
+      ? manualRemovalRescan.volumeId
+      : null;
+  const removalRescanScanId =
+    manualRemovalRescan?.status === "rescanning"
+      ? manualRemovalRescan.scanId
+      : null;
+  const removalRescanAttempt =
+    removalRescanVolId !== null && removalRescanScanId !== null
+      ? (finishedSummariesById[removalRescanScanId] ??
+        (lastAttemptByVolume[removalRescanVolId]?.scanId === removalRescanScanId
+          ? lastAttemptByVolume[removalRescanVolId]
+          : null))
+      : null;
+  const removalRescanFinished =
+    removalRescanAttempt !== null &&
+    removalRescanAttempt.volumeId === removalRescanVolId &&
+    removalRescanAttempt.scanId === removalRescanScanId &&
+    Boolean(finishedScanIds[removalRescanAttempt.scanId]);
+  useEffect(() => {
+    if (
+      manualRemovalRescan !== null &&
+      manualRemovalRescan.status === "rescanning" &&
+      manualRemovalRescan.scanId !== null &&
+      removalRescanAttempt !== null &&
+      removalRescanFinished
+    ) {
+      void handleObservedRemovalScan(removalRescanAttempt, async (volId) => {
+        await refreshActiveVolume();
+        void setHistoryRange(useDriveStore.getState().historyRange);
+        return (
+          useDriveStore
+            .getState()
+            .volumes.find((v) => v.volumeId === volId) ?? null
+        );
+      });
+    }
+  }, [
+    manualRemovalRescan,
+    removalRescanAttempt,
+    removalRescanFinished,
+    handleObservedRemovalScan,
+    refreshActiveVolume,
     setHistoryRange,
   ]);
 
@@ -491,6 +641,37 @@ export function App() {
   const hasManualDeleteBanner = Boolean(
     manualDeleteReport || manualDeleteError,
   );
+  const hasUninstallTrackingBanner = Boolean(
+    platformProfile.supportsWindowsAppUninstall &&
+      activeUninstallSession &&
+      activeUninstallSession.status !== "cancelled",
+  );
+
+  const handleDoneUninstallRescan = () => {
+    void beginDoneUninstallRescan({
+      activeScan,
+      isCleanupScanBusy,
+      startScan: async (trackedVolumeId) => {
+        invalidateManualSafetyState(trackedVolumeId);
+        invalidateCleanupPreviewForScan(trackedVolumeId);
+        return startScan(trackedVolumeId);
+      },
+      getScanSnapshot: () => {
+        const s = useScanStore.getState();
+        return {
+          activeScan: s.activeScan,
+          lastAttemptByVolume: s.lastAttemptByVolume,
+          finishedSummariesById: s.finishedSummariesById,
+          errorByVolume: s.errorByVolume,
+        };
+      },
+      onAfterMeasure: async () => {
+        await refreshActiveVolume();
+        void loadInstalledApps();
+        void setHistoryRange(useDriveStore.getState().historyRange);
+      },
+    });
+  };
 
   const handleConfirmManualDelete = async () => {
     const activeScanIdForTarget =
@@ -571,6 +752,36 @@ export function App() {
         await refreshActiveVolume();
         void loadRunwayForVolume(report.volumeId);
         void setHistoryRange(useDriveStore.getState().historyRange);
+        if (report.deletedFilesCount > 0) {
+          void beginPostRemovalRescan({
+            report,
+            activeScan: useScanStore.getState().activeScan,
+            isCleanupScanBusy,
+            startScan: async (trackedVolumeId) => {
+              invalidateManualSafetyState(trackedVolumeId);
+              invalidateCleanupPreviewForScan(trackedVolumeId);
+              return startScan(trackedVolumeId);
+            },
+            getScanSnapshot: () => {
+              const s = useScanStore.getState();
+              return {
+                activeScan: s.activeScan,
+                lastAttemptByVolume: s.lastAttemptByVolume,
+                finishedSummariesById: s.finishedSummariesById,
+                errorByVolume: s.errorByVolume,
+              };
+            },
+            readFreshVolume: async (volId) => {
+              await refreshActiveVolume();
+              void setHistoryRange(useDriveStore.getState().historyRange);
+              return (
+                useDriveStore
+                  .getState()
+                  .volumes.find((v) => v.volumeId === volId) ?? null
+              );
+            },
+          });
+        }
       },
     });
   };
@@ -584,8 +795,31 @@ export function App() {
       willMinimizeFallback={willMinimizeFallback}
       onEscapeCancelActiveWork={handleEscapeCancelActiveWork}
       alertBanner={
-        hasAlertBanner || willMinimizeFallback || hasManualDeleteBanner ? (
+        hasAlertBanner ||
+        willMinimizeFallback ||
+        hasManualDeleteBanner ||
+        hasUninstallTrackingBanner ? (
           <div className="space-y-2.5">
+            {hasUninstallTrackingBanner ? (
+              <UninstallTrackingBanner
+                session={activeUninstallSession}
+                isRetryingHandoff={isRetryingUninstallHandoff}
+                isCompletingMeasurement={isCompletingUninstallMeasurement}
+                sessionError={uninstallSessionError}
+                currentSelectedVolumeId={selectedVolumeId}
+                unitSystem={settings.unitSystem}
+                onDoneRescan={handleDoneUninstallRescan}
+                onRetryHandoff={() => {
+                  void retryUninstallHandoff();
+                }}
+                onCancelTracking={() => {
+                  void cancelUninstallTracking();
+                }}
+                onDismissMeasured={() => {
+                  void dismissMeasuredUninstallSession();
+                }}
+              />
+            ) : null}
             {willMinimizeFallback ? (
               <div
                 role="status"
@@ -640,8 +874,16 @@ export function App() {
             {hasManualDeleteBanner ? (
               <ManualDeleteReportBanner
                 report={manualDeleteReport}
+                removalRescan={manualRemovalRescan}
                 error={manualDeleteError}
                 unitSystem={settings.unitSystem}
+                onReviewPermanentDelete={(volId, paths) => {
+                  void openManualConfirmForPaths(
+                    volId,
+                    paths,
+                    "permanent_delete",
+                  );
+                }}
                 onDismissReport={dismissManualDeleteReport}
                 onDismissError={dismissManualDeleteError}
               />
@@ -1021,7 +1263,21 @@ export function App() {
       <FileContextMenu
         menu={manualContextMenu}
         unitSystem={settings.unitSystem}
-        onDeletePermanently={openManualConfirmFromMenu}
+        matchedInstalledApp={
+          platformProfile.supportsWindowsAppUninstall &&
+          manualContextMenu !== null &&
+          manualContextMenu.targetFiles.length === 1
+            ? findMatchingInstalledAppForPath(
+                installedAppEntries,
+                manualContextMenu.targetFiles[0]?.path,
+              )
+            : null
+        }
+        onMoveToRecycleBin={() => openManualConfirmFromMenu("recycle_bin")}
+        onDeletePermanently={() =>
+          openManualConfirmFromMenu("permanent_delete")
+        }
+        onUninstallApp={(entry) => openUninstallReview(entry)}
         onClose={closeManualContextMenu}
       />
 
@@ -1036,6 +1292,29 @@ export function App() {
           void handleConfirmManualDelete();
         }}
       />
+
+      {platformProfile.supportsWindowsAppUninstall ? (
+        <UninstallReviewModal
+          entry={uninstallReviewEntry}
+          isStarting={isStartingUninstallHandoff}
+          error={uninstallSessionError}
+          unitSystem={settings.unitSystem}
+          onCancel={closeUninstallReview}
+          onConfirmHandoff={() => {
+            void confirmAndStartUninstallHandoff().then((sess) => {
+              if (
+                sess &&
+                sess.status === "awaiting_return" &&
+                sess.uninstallerExited &&
+                sess.verificationState === "no_longer_detected" &&
+                sess.baseline?.isStableVolumeId
+              ) {
+                handleDoneUninstallRescan();
+              }
+            });
+          }}
+        />
+      ) : null}
     </AppShell>
   );
 }

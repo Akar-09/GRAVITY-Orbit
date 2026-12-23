@@ -20,9 +20,10 @@ use crate::cleanup::preview::{
     ScopePreviewParams, VerifiedPreviewCandidate,
 };
 use crate::cleanup::safety_policy::{
-    evaluate_live_file_safety, validate_directory_or_target_for_cleanup_route,
-    validate_raw_path_hygiene_for_os, verify_directory_eligible_as_personal_root,
-    DirectoryPolicyPurpose, SafetyPolicyContext, MAX_SAFETY_BATCH_PATHS,
+    evaluate_live_entry_safety, evaluate_live_file_safety,
+    validate_directory_or_target_for_cleanup_route, validate_raw_path_hygiene_for_os,
+    verify_directory_eligible_as_personal_root, DirectoryPolicyPurpose, SafetyPolicyContext,
+    MAX_FOLDER_BROWSE_VERIFY_ENTRIES, MAX_FOLDER_EXEC_VERIFY_ENTRIES, MAX_SAFETY_BATCH_PATHS,
 };
 use crate::db::{
     cleanup_repo::{self, FinalizeCleanupBatch, NewCleanupBatch, NewQuarantineItem},
@@ -30,17 +31,20 @@ use crate::db::{
 };
 use crate::domain::cleanup::{
     build_collision_free_restore_path, build_free_space_explanation,
-    build_permanent_delete_space_explanation, compute_signed_free_delta,
-    is_same_or_descendant_path_key, normalize_win_path_key, path_key_overlaps,
-    BatchSafetyInspectionResponse, CandidateFingerprint, CleanupBatchReport, CleanupBatchStatus,
-    CleanupCategory, CleanupConfirmationOperation, CleanupConfirmationSummary, CleanupEntryKind,
-    CleanupOverviewSnapshot, CleanupPreviewMode, CleanupPreviewSummary, CleanupRuleId,
-    CleanupScanOutcome, CleanupScopeRoot, DeleteItemSkipReason, DeletedFileOutcome,
-    FileSafetyClass, ManualDeleteInspectionSummary, MoveItemSkipReason, MovedItemOutcome,
-    PermanentDeleteReport, QuarantineItemState, QuarantineVaultStatus, RestoreConflictKind,
-    RestoreItemResponse, RestoreResolutionStrategy, VerifiedPersonalRoot, DEFAULT_TEMP_STALE_HOURS,
+    build_permanent_delete_space_explanation, build_recycle_bin_space_explanation,
+    compute_signed_free_delta, is_same_or_descendant_path_key, normalize_win_path_key,
+    path_key_overlaps, BatchSafetyInspectionResponse, CandidateFingerprint, CleanupBatchReport,
+    CleanupBatchStatus, CleanupCategory, CleanupConfirmationOperation, CleanupConfirmationSummary,
+    CleanupEntryKind, CleanupOverviewSnapshot, CleanupPreviewMode, CleanupPreviewSummary,
+    CleanupRuleId, CleanupScanOutcome, CleanupScopeRoot, DeleteItemSkipReason, DeletedFileOutcome,
+    FileSafetyClass, ManualDeleteInspectionSummary, ManualRemovalMode, MoveItemSkipReason,
+    MovedItemOutcome, PermanentDeleteReport, QuarantineItemState, QuarantineVaultStatus,
+    RestoreConflictKind, RestoreItemResponse, RestoreResolutionStrategy, VerifiedPersonalRoot,
+    DEFAULT_TEMP_STALE_HOURS,
 };
-use crate::domain::drive::{HistoryRange, UnavailableReason, VolumeInfo, VolumeStatus};
+use crate::domain::drive::{
+    HistoryRange, StableIdKind, UnavailableReason, VolumeInfo, VolumeStatus,
+};
 use crate::domain::error::{AppError, AppResult};
 use crate::domain::platform::{FileObjectId, HostOsFamily};
 use crate::domain::runway::{compute_runway_forecast, RunwayForecast};
@@ -55,7 +59,8 @@ use crate::platform::WindowsSafetyEnvProvider;
 use crate::platform::{
     CleanupFsError, CleanupFsOps, CleanupNodeProbe, DriveProvider, FsEntryReader,
     SafetyEnvironmentProvider, SafetyEnvironmentSnapshot, SingleInstanceHandle,
-    VerifiedMoveEntryKind, VerifiedMoveOutcome, VerifiedMoveTarget, VerifiedRegularFileTarget,
+    VerifiedDirectoryTarget, VerifiedMoveEntryKind, VerifiedMoveOutcome, VerifiedMoveTarget,
+    VerifiedRecycleTarget, VerifiedRegularFileTarget,
 };
 use crate::scanner::ScanCoordinator;
 
@@ -140,6 +145,8 @@ struct QuarantineDiskManifest {
 #[cfg(all(test, windows))]
 type BeforeRegisterPreviewHook = Box<dyn FnOnce() + Send + Sync>;
 
+type RegisteredAppDirsProvider = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
+
 pub struct CleanupCoordinator {
     db: Arc<Database>,
     drives: Arc<dyn DriveProvider>,
@@ -157,6 +164,7 @@ pub struct CleanupCoordinator {
     latest_delete_report: Mutex<Option<PermanentDeleteReport>>,
     startup_recovery_notice: Mutex<Option<String>>,
     safety_env: Mutex<Arc<dyn SafetyEnvironmentProvider>>,
+    registered_app_dirs_provider: Mutex<Option<RegisteredAppDirsProvider>>,
     user_profile_override: Mutex<Option<PathBuf>>,
     system_temp_override: Mutex<Option<PathBuf>>,
     #[cfg(all(test, windows))]
@@ -214,6 +222,7 @@ impl CleanupCoordinator {
             latest_delete_report: Mutex::new(None),
             startup_recovery_notice: Mutex::new(None),
             safety_env: Mutex::new(default_safety_env),
+            registered_app_dirs_provider: Mutex::new(None),
             user_profile_override: Mutex::new(None),
             system_temp_override: Mutex::new(None),
             #[cfg(all(test, windows))]
@@ -225,6 +234,12 @@ impl CleanupCoordinator {
     pub fn set_safety_env_provider(&self, provider: Arc<dyn SafetyEnvironmentProvider>) {
         if let Ok(mut g) = self.safety_env.lock() {
             *g = provider;
+        }
+    }
+
+    pub fn set_registered_app_dirs_provider(&self, provider: RegisteredAppDirsProvider) {
+        if let Ok(mut g) = self.registered_app_dirs_provider.lock() {
+            *g = Some(provider);
         }
     }
 
@@ -284,6 +299,13 @@ impl CleanupCoordinator {
                 .fs_ops
                 .probe_entry(&mount_root.join("Windows"), 4096, false)
                 .is_ok_and(|p| p.exists && p.is_dir);
+        let registered_app_dirs: Vec<PathBuf> = self
+            .registered_app_dirs_provider
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|cb| cb())
+            .unwrap_or_default();
 
         let ctx = SafetyPolicyContext {
             expected_volume_id: volume_id,
@@ -293,6 +315,7 @@ impl CleanupCoordinator {
             default_quarantine_root: &self.default_quarantine_root,
             env: &env_snap,
             verified_personal_roots: &verified_root_paths,
+            registered_app_install_dirs: &registered_app_dirs,
             current_user_profile_override: user_override.as_deref(),
             system_temp_override: temp_override.as_deref(),
             volume_has_windows_dir: has_win_dir,
@@ -2481,6 +2504,7 @@ impl CleanupCoordinator {
                     candidate_id: cand.candidate_id.clone(),
                     name: cand.name.clone(),
                     path: cand.path.clone(),
+                    entry_kind: cand.entry_kind,
                     deleted: false,
                     logical_bytes: 0,
                     allocated_bytes: 0,
@@ -2512,6 +2536,7 @@ impl CleanupCoordinator {
                     candidate_id: cand.candidate_id.clone(),
                     name: cand.name.clone(),
                     path: cand.path.clone(),
+                    entry_kind: cand.entry_kind,
                     deleted: false,
                     logical_bytes: 0,
                     allocated_bytes: 0,
@@ -2534,6 +2559,7 @@ impl CleanupCoordinator {
                     candidate_id: cand.candidate_id.clone(),
                     name: cand.name.clone(),
                     path: cand.path.clone(),
+                    entry_kind: cand.entry_kind,
                     deleted: false,
                     logical_bytes: 0,
                     allocated_bytes: 0,
@@ -2549,6 +2575,7 @@ impl CleanupCoordinator {
                     candidate_id: cand.candidate_id.clone(),
                     name: cand.name.clone(),
                     path: cand.path.clone(),
+                    entry_kind: cand.entry_kind,
                     deleted: false,
                     logical_bytes: 0,
                     allocated_bytes: 0,
@@ -2566,6 +2593,7 @@ impl CleanupCoordinator {
                     candidate_id: cand.candidate_id.clone(),
                     name: cand.name.clone(),
                     path: cand.path.clone(),
+                    entry_kind: cand.entry_kind,
                     deleted: false,
                     logical_bytes: 0,
                     allocated_bytes: 0,
@@ -2592,6 +2620,7 @@ impl CleanupCoordinator {
                     candidate_id: cand.candidate_id.clone(),
                     name: cand.name.clone(),
                     path: cand.path.clone(),
+                    entry_kind: cand.entry_kind,
                     deleted: false,
                     logical_bytes: 0,
                     allocated_bytes: 0,
@@ -2665,6 +2694,7 @@ impl CleanupCoordinator {
                     candidate_id: cand.candidate_id.clone(),
                     name: cand.name.clone(),
                     path: cand.path.clone(),
+                    entry_kind: cand.entry_kind,
                     deleted: false,
                     logical_bytes: 0,
                     allocated_bytes: 0,
@@ -2699,6 +2729,7 @@ impl CleanupCoordinator {
                         candidate_id: cand.candidate_id.clone(),
                         name: cand.name.clone(),
                         path: cand.path.clone(),
+                        entry_kind: cand.entry_kind,
                         deleted: true,
                         logical_bytes: cand.logical_bytes,
                         allocated_bytes: cand.allocated_bytes,
@@ -2732,6 +2763,9 @@ impl CleanupCoordinator {
                         | CleanupFsError::CrossVolumeNotAllowed => {
                             DeleteItemSkipReason::ProtectedOrInvalidPath
                         }
+                        CleanupFsError::RecycleBinUnavailable(_) => {
+                            DeleteItemSkipReason::RecycleBinUnavailable
+                        }
                         CleanupFsError::Cancelled => DeleteItemSkipReason::Cancelled,
                         CleanupFsError::Io(_) | CleanupFsError::AlreadyExists => {
                             DeleteItemSkipReason::IoError
@@ -2742,6 +2776,7 @@ impl CleanupCoordinator {
                         candidate_id: cand.candidate_id.clone(),
                         name: cand.name.clone(),
                         path: cand.path.clone(),
+                        entry_kind: cand.entry_kind,
                         deleted: false,
                         logical_bytes: 0,
                         allocated_bytes: 0,
@@ -2796,11 +2831,15 @@ impl CleanupCoordinator {
             CleanupBatchStatus::Completed
         };
 
+        let is_stable_volume_id =
+            vol_before.is_stable_id && vol_before.stable_id_kind != StableIdKind::MountFallback;
         let report = PermanentDeleteReport {
             deletion_id: deletion_id.clone(),
             volume_id,
+            is_stable_volume_id,
             drive_display_name: vol_before.display_name,
             mount_point: vol_before.mount_point,
+            removal_mode: ManualRemovalMode::PermanentDelete,
             started_at,
             finished_at,
             status,
@@ -2813,6 +2852,7 @@ impl CleanupCoordinator {
             volume_free_bytes_after: volume_free_after,
             volume_free_delta_bytes: volume_free_delta,
             free_space_explanation: explanation,
+            recycle_bin_unavailable_paths: Vec::new(),
             item_outcomes,
         };
 
@@ -2905,12 +2945,14 @@ impl CleanupCoordinator {
                     if !seen.insert(key) {
                         continue;
                     }
-                    let verdict = evaluate_live_file_safety(
+                    let verdict = evaluate_live_entry_safety(
                         trimmed,
                         policy_ctx,
                         self.fs_ops.as_ref(),
                         cluster_bytes,
                         now_utc,
+                        true,
+                        MAX_FOLDER_BROWSE_VERIFY_ENTRIES,
                     );
                     out.push(verdict.item);
                 }
@@ -2925,30 +2967,45 @@ impl CleanupCoordinator {
         })
     }
 
-    /// Read-only inspection for manual file selection (`Delete permanently…`).
-    /// Applies the central file-safety policy on canonical paths and live handles, strips any
-    /// protected, unknown, locked, or multi-hardlink items from the pending confirmation session,
-    /// and stores a TTL-bounded one-time session ONLY when at least one eligible file remains.
+    /// Read-only inspection for manual file or folder selection (`Move to Recycle Bin` default or
+    /// `Delete permanently` deliberate choice).
+    /// Applies the central file-safety policy on canonical paths and live handles (including
+    /// recursive subtree verification for folders), strips any protected, unknown, locked,
+    /// junction-bearing, or multi-hardlink items from the pending confirmation session, and stores
+    /// a TTL-bounded one-time session ONLY when at least one eligible item remains.
     pub fn inspect_manual_delete_targets(
         &self,
         volume_id: &str,
         raw_paths: &[String],
     ) -> AppResult<ManualDeleteInspectionSummary> {
+        self.inspect_manual_removal_targets(
+            volume_id,
+            raw_paths,
+            ManualRemovalMode::PermanentDelete,
+        )
+    }
+
+    pub fn inspect_manual_removal_targets(
+        &self,
+        volume_id: &str,
+        raw_paths: &[String],
+        removal_mode: ManualRemovalMode,
+    ) -> AppResult<ManualDeleteInspectionSummary> {
         self.ensure_destructive_supported()?;
         let trimmed_vid = volume_id.trim();
         if trimmed_vid.is_empty() {
             return Err(AppError::Validation(
-                "Select a drive before inspecting files for permanent deletion.".into(),
+                "Select a drive before inspecting items for removal.".into(),
             ));
         }
         if raw_paths.is_empty() {
             return Err(AppError::Validation(
-                "Select at least one file to inspect for permanent deletion.".into(),
+                "Select at least one file or folder to inspect.".into(),
             ));
         }
         if raw_paths.len() > MAX_MANUAL_DELETE_TARGETS {
             return Err(AppError::Validation(format!(
-                "Manual permanent deletion supports up to {MAX_MANUAL_DELETE_TARGETS} selected files at a time."
+                "Manual removal supports up to {MAX_MANUAL_DELETE_TARGETS} selected items at a time."
             )));
         }
 
@@ -2978,7 +3035,7 @@ impl CleanupCoordinator {
         let epoch_at_start = self
             .manual_session_registry
             .lock()
-            .map_err(|_| AppError::Internal("Manual delete session lock poisoned.".into()))?
+            .map_err(|_| AppError::Internal("Manual removal session lock poisoned.".into()))?
             .epoch;
         let now_utc = Utc::now();
         let next_num = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -2997,6 +3054,7 @@ impl CleanupCoordinator {
                     mount_root: &mount_root,
                     cluster_bytes,
                     raw_paths,
+                    removal_mode,
                     fs_ops: self.fs_ops.as_ref(),
                     policy_ctx: policy_ctx.clone(),
                     now_utc,
@@ -3006,7 +3064,7 @@ impl CleanupCoordinator {
 
         if summary.targets.is_empty() {
             return Err(AppError::Validation(
-                "No valid file paths were provided.".into(),
+                "No valid file or folder paths were provided.".into(),
             ));
         }
 
@@ -3029,23 +3087,25 @@ impl CleanupCoordinator {
         Ok(summary)
     }
 
-    /// Permanently deletes confirmed eligible manual file selections from `session_id` after
-    /// re-running the central file-safety policy AND verifying NTFS identity, single hard-link
-    /// count (`require_single_hardlink: true`), canonical handle path, and exclusive access on the
-    /// open Win32 delete handle.
+    /// Executes confirmed eligible manual selections from `session_id` using the session's bound
+    /// removal mode (`Move to Recycle Bin` default or `Delete permanently` deliberate choice).
+    /// Immediately re-runs the central file/folder safety policy (including subtree & junction
+    /// checks) and verifies NTFS identity before acting. When `RecycleBin` is unavailable on a
+    /// target, GRAVITY leaves the item completely untouched and reports the exact reason so the
+    /// user can separately decide whether to choose permanent deletion.
     pub fn execute_manual_delete(&self, session_id: &str) -> AppResult<PermanentDeleteReport> {
         self.ensure_destructive_supported()?;
         self.ensure_exclusive_instance()?;
         if self.scanner.active_snapshot().is_some() {
             return Err(AppError::CleanupBusy(
-                "Wait for the active storage scan to finish before deleting files.".into(),
+                "Wait for the active storage scan to finish before removing items.".into(),
             ));
         }
 
         let trimmed_sid = session_id.trim();
         if trimmed_sid.is_empty() {
             return Err(AppError::Validation(
-                "A valid confirmation session ID is required for permanent deletion.".into(),
+                "A valid confirmation session ID is required.".into(),
             ));
         }
 
@@ -3055,7 +3115,7 @@ impl CleanupCoordinator {
             let mut reg = self
                 .manual_session_registry
                 .lock()
-                .map_err(|_| AppError::Internal("Manual delete session lock poisoned.".into()))?;
+                .map_err(|_| AppError::Internal("Manual removal session lock poisoned.".into()))?;
             reg.sessions
                 .retain(|s| s.created_at.elapsed() <= MANUAL_DELETE_SESSION_TTL);
             let pos = reg
@@ -3064,7 +3124,7 @@ impl CleanupCoordinator {
                 .position(|s| s.session_id == trimmed_sid)
                 .ok_or_else(|| {
                     AppError::Validation(
-                        "Confirmation session has expired, contained no eligible files, or was already processed. Inspect the file(s) again to retry."
+                        "Confirmation session has expired, contained no eligible items, or was already processed. Inspect the item(s) again to retry."
                             .into(),
                     )
                 })?;
@@ -3073,7 +3133,7 @@ impl CleanupCoordinator {
 
         if session.entries.is_empty() {
             return Err(AppError::Validation(
-                "No eligible files were approved in this confirmation session.".into(),
+                "No eligible items were approved in this confirmation session.".into(),
             ));
         }
 
@@ -3082,7 +3142,7 @@ impl CleanupCoordinator {
             || vol_before.unavailable_reason == Some(UnavailableReason::UnreliableVolumeTotal);
         if !is_readable {
             return Err(AppError::Validation(format!(
-                "Drive '{}' is not ready; deletion aborted.",
+                "Drive '{}' is not ready; removal aborted.",
                 vol_before.display_name
             )));
         }
@@ -3097,10 +3157,12 @@ impl CleanupCoordinator {
             })?;
         if live_mount_vid != session.volume_id {
             return Err(AppError::Validation(
-                "Drive mount identity changed after confirmation; deletion aborted safely.".into(),
+                "Drive mount identity changed after confirmation; removal aborted safely.".into(),
             ));
         }
         let volume_free_before = vol_before.capacity.as_ref().map(|c| c.free_bytes);
+        let is_stable_volume_id =
+            vol_before.is_stable_id && vol_before.stable_id_kind != StableIdKind::MountFallback;
         let cluster_bytes = self
             .fs_reader
             .query_cluster_bytes(&session.mount_root)
@@ -3113,6 +3175,7 @@ impl CleanupCoordinator {
 
         let mut item_outcomes: Vec<DeletedFileOutcome> = Vec::with_capacity(session.entries.len());
         let mut deleted_norm_keys: HashSet<String> = HashSet::new();
+        let mut recycle_bin_unavailable_paths: Vec<String> = Vec::new();
         let mut deleted_files_count = 0usize;
         let mut skipped_files_count = 0usize;
         let mut deleted_logical_bytes = 0u64;
@@ -3129,34 +3192,43 @@ impl CleanupCoordinator {
                     candidate_id: insp.target_id.clone(),
                     name: insp.name.clone(),
                     path: insp.path.clone(),
+                    entry_kind: verified_id.entry_kind,
                     deleted: false,
                     logical_bytes: 0,
                     allocated_bytes: 0,
                     skip_reason: Some(DeleteItemSkipReason::Cancelled),
-                    message: "Skipped because the deletion batch was cancelled.".into(),
+                    message: "Skipped because the removal batch was cancelled.".into(),
                 });
                 continue;
             }
 
             let target_path = &verified_id.canonical_mount_path;
 
-            // Re-run central authoritative live safety evaluation immediately before opening the delete handle!
+            // Re-run central authoritative live safety evaluation (including folder subtree &
+            // junction checks) immediately before acting!
             let live_verdict = self.with_safety_policy_context(
                 &session.volume_id,
                 &session.mount_root,
                 false,
                 |policy_ctx| {
-                    evaluate_live_file_safety(
+                    evaluate_live_entry_safety(
                         &target_path.display().to_string(),
                         policy_ctx,
                         self.fs_ops.as_ref(),
                         cluster_bytes,
                         Utc::now(),
+                        true,
+                        MAX_FOLDER_EXEC_VERIFY_ENTRIES,
                     )
                 },
             )?;
 
-            if !live_verdict.item.can_manual_delete {
+            let mode_allowed = match session.removal_mode {
+                ManualRemovalMode::RecycleBin => live_verdict.item.can_recycle,
+                ManualRemovalMode::PermanentDelete => live_verdict.item.can_manual_delete,
+            };
+
+            if !mode_allowed {
                 let skip_reason = match live_verdict.item.reason_code {
                     crate::domain::cleanup::FileSafetyReasonCode::NotFound => {
                         DeleteItemSkipReason::VanishedBeforeDelete
@@ -3184,6 +3256,7 @@ impl CleanupCoordinator {
                     | crate::domain::cleanup::FileSafetyReasonCode::SystemAttributeProtected
                     | crate::domain::cleanup::FileSafetyReasonCode::InstalledApplicationOrRuntime
                     | crate::domain::cleanup::FileSafetyReasonCode::ManagedGameInstallation
+                    | crate::domain::cleanup::FileSafetyReasonCode::ContainsProtectedItems
                     | crate::domain::cleanup::FileSafetyReasonCode::OtherUserProfile => {
                         DeleteItemSkipReason::SystemCriticalProtected
                     }
@@ -3195,9 +3268,12 @@ impl CleanupCoordinator {
                             .is_some_and(|p| {
                                 p.exists
                                     && (p.file_id != Some(verified_id.file_id)
-                                        || p.logical_bytes != verified_id.logical_bytes
-                                        || p.modified_time_100ns != verified_id.modified_time_100ns
-                                        || p.creation_time_100ns != verified_id.creation_time_100ns)
+                                        || (verified_id.entry_kind == CleanupEntryKind::File
+                                            && (p.logical_bytes != verified_id.logical_bytes
+                                                || p.modified_time_100ns
+                                                    != verified_id.modified_time_100ns
+                                                || p.creation_time_100ns
+                                                    != verified_id.creation_time_100ns)))
                             });
                         if changed {
                             DeleteItemSkipReason::ChangedSincePreview
@@ -3212,6 +3288,7 @@ impl CleanupCoordinator {
                     candidate_id: insp.target_id.clone(),
                     name: insp.name.clone(),
                     path: insp.path.clone(),
+                    entry_kind: verified_id.entry_kind,
                     deleted: false,
                     logical_bytes: 0,
                     allocated_bytes: 0,
@@ -3222,45 +3299,101 @@ impl CleanupCoordinator {
             }
 
             if let Some(ref live_id) = live_verdict.verified_identity {
-                if live_id.file_id != verified_id.file_id
-                    || live_id.logical_bytes != verified_id.logical_bytes
-                    || live_id.modified_time_100ns != verified_id.modified_time_100ns
-                    || live_id.creation_time_100ns != verified_id.creation_time_100ns
-                    || normalize_win_path_key(&live_id.canonical_mount_path)
-                        != normalize_win_path_key(&verified_id.canonical_mount_path)
-                {
+                let path_changed = normalize_win_path_key(&live_id.canonical_mount_path)
+                    != normalize_win_path_key(&verified_id.canonical_mount_path);
+                let identity_changed = live_id.entry_kind != verified_id.entry_kind
+                    || live_id.file_id != verified_id.file_id
+                    || path_changed
+                    || (verified_id.entry_kind == CleanupEntryKind::File
+                        && (live_id.logical_bytes != verified_id.logical_bytes
+                            || live_id.modified_time_100ns != verified_id.modified_time_100ns
+                            || live_id.creation_time_100ns != verified_id.creation_time_100ns))
+                    || (verified_id.entry_kind == CleanupEntryKind::Directory
+                        && (live_id.item_count != verified_id.item_count
+                            || live_id.logical_bytes != verified_id.logical_bytes));
+                if identity_changed {
                     skipped_files_count += 1;
                     item_outcomes.push(DeletedFileOutcome {
                         candidate_id: insp.target_id.clone(),
                         name: insp.name.clone(),
                         path: insp.path.clone(),
+                        entry_kind: verified_id.entry_kind,
                         deleted: false,
                         logical_bytes: 0,
                         allocated_bytes: 0,
                         skip_reason: Some(DeleteItemSkipReason::ChangedSincePreview),
                         message:
-                            "File identity, size, or timestamps changed after confirmation opened."
+                            "Item identity, contents, or timestamps changed after confirmation opened."
                                 .into(),
                     });
                     continue;
                 }
             }
 
-            let expected_target = VerifiedRegularFileTarget {
-                volume_id: session.volume_id.clone(),
-                mount_root: session.mount_root.clone(),
-                logical_bytes: verified_id.logical_bytes,
-                modified_time_100ns: verified_id.modified_time_100ns,
-                creation_time_100ns: verified_id.creation_time_100ns,
-                file_id: verified_id.file_id,
-                require_single_hardlink: true,
-            };
+            let op_result: Result<&'static str, CleanupFsError> =
+                match (session.removal_mode, verified_id.entry_kind) {
+                    (ManualRemovalMode::RecycleBin, CleanupEntryKind::File) => {
+                        let expected_recycle =
+                            VerifiedRecycleTarget::RegularFile(VerifiedRegularFileTarget {
+                                volume_id: session.volume_id.clone(),
+                                mount_root: session.mount_root.clone(),
+                                logical_bytes: verified_id.logical_bytes,
+                                modified_time_100ns: verified_id.modified_time_100ns,
+                                creation_time_100ns: verified_id.creation_time_100ns,
+                                file_id: verified_id.file_id,
+                                require_single_hardlink: true,
+                            });
+                        self.fs_ops
+                            .recycle_verified_target(target_path, &expected_recycle)
+                            .map(|()| "Moved to Windows Recycle Bin.")
+                    }
+                    (ManualRemovalMode::RecycleBin, CleanupEntryKind::Directory) => {
+                        let expected_recycle =
+                            VerifiedRecycleTarget::Directory(VerifiedDirectoryTarget {
+                                volume_id: session.volume_id.clone(),
+                                mount_root: session.mount_root.clone(),
+                                root_creation_time_100ns: verified_id.creation_time_100ns,
+                                root_file_id: verified_id.file_id,
+                                expected_files_count: verified_id.files_count,
+                                expected_dirs_count: verified_id.dirs_count,
+                            });
+                        self.fs_ops
+                            .recycle_verified_target(target_path, &expected_recycle)
+                            .map(|()| "Moved folder to Windows Recycle Bin.")
+                    }
+                    (ManualRemovalMode::PermanentDelete, CleanupEntryKind::File) => {
+                        let expected_target = VerifiedRegularFileTarget {
+                            volume_id: session.volume_id.clone(),
+                            mount_root: session.mount_root.clone(),
+                            logical_bytes: verified_id.logical_bytes,
+                            modified_time_100ns: verified_id.modified_time_100ns,
+                            creation_time_100ns: verified_id.creation_time_100ns,
+                            file_id: verified_id.file_id,
+                            require_single_hardlink: true,
+                        };
+                        self.fs_ops
+                            .delete_verified_regular_file(target_path, &expected_target)
+                            .map(|()| "Permanently deleted via verified exclusive file handle.")
+                    }
+                    (ManualRemovalMode::PermanentDelete, CleanupEntryKind::Directory) => {
+                        let expected_dir = VerifiedDirectoryTarget {
+                            volume_id: session.volume_id.clone(),
+                            mount_root: session.mount_root.clone(),
+                            root_creation_time_100ns: verified_id.creation_time_100ns,
+                            root_file_id: verified_id.file_id,
+                            expected_files_count: verified_id.files_count,
+                            expected_dirs_count: verified_id.dirs_count,
+                        };
+                        self.fs_ops
+                            .delete_verified_directory_tree(target_path, &expected_dir)
+                            .map(|()| {
+                                "Folder permanently deleted via verified non-reparse handles."
+                            })
+                    }
+                };
 
-            match self
-                .fs_ops
-                .delete_verified_regular_file(target_path, &expected_target)
-            {
-                Ok(()) => {
+            match op_result {
+                Ok(success_msg) => {
                     deleted_files_count += 1;
                     deleted_logical_bytes =
                         deleted_logical_bytes.saturating_add(verified_id.logical_bytes);
@@ -3271,11 +3404,12 @@ impl CleanupCoordinator {
                         candidate_id: insp.target_id.clone(),
                         name: insp.name.clone(),
                         path: insp.path.clone(),
+                        entry_kind: verified_id.entry_kind,
                         deleted: true,
                         logical_bytes: verified_id.logical_bytes,
                         allocated_bytes: verified_id.allocated_bytes,
                         skip_reason: None,
-                        message: "Permanently deleted via verified exclusive file handle.".into(),
+                        message: success_msg.into(),
                     });
                 }
                 Err(err) => {
@@ -3286,8 +3420,8 @@ impl CleanupCoordinator {
                     self.logger.warn(
                         "cleanup.manual_delete_skip",
                         &format!(
-                            "Skipped manual permanent deletion of '{}': {err_msg}",
-                            insp.path
+                            "Skipped manual {:?} of '{}': {err_msg}",
+                            session.removal_mode, insp.path
                         ),
                     );
                     let skip_reason = match err {
@@ -3309,6 +3443,10 @@ impl CleanupCoordinator {
                         CleanupFsError::CrossVolumeNotAllowed => {
                             DeleteItemSkipReason::ProtectedOrInvalidPath
                         }
+                        CleanupFsError::RecycleBinUnavailable(_) => {
+                            recycle_bin_unavailable_paths.push(insp.path.clone());
+                            DeleteItemSkipReason::RecycleBinUnavailable
+                        }
                         CleanupFsError::Cancelled => DeleteItemSkipReason::Cancelled,
                         CleanupFsError::Io(_) | CleanupFsError::AlreadyExists => {
                             DeleteItemSkipReason::IoError
@@ -3319,6 +3457,7 @@ impl CleanupCoordinator {
                         candidate_id: insp.target_id.clone(),
                         name: insp.name.clone(),
                         path: insp.path.clone(),
+                        entry_kind: verified_id.entry_kind,
                         deleted: false,
                         logical_bytes: 0,
                         allocated_bytes: 0,
@@ -3336,18 +3475,26 @@ impl CleanupCoordinator {
         let volume_free_after = vol_after
             .as_ref()
             .and_then(|v| v.capacity.as_ref().map(|c| c.free_bytes));
-        let volume_free_delta = compute_signed_free_delta(volume_free_before, volume_free_after);
+        let volume_free_delta = if is_stable_volume_id {
+            compute_signed_free_delta(volume_free_before, volume_free_after)
+        } else {
+            None
+        };
 
         if deleted_files_count > 0 {
             if let Some(ref va) = vol_after {
                 if let Some(ref cap) = va.capacity {
+                    let source = match session.removal_mode {
+                        ManualRemovalMode::RecycleBin => "manual_recycle",
+                        ManualRemovalMode::PermanentDelete => "manual_delete",
+                    };
                     let _ = self.db.with_conn(|conn| {
                         observations_repo::insert_observation(
                             conn,
                             &session.volume_id,
                             &finished_at,
                             cap,
-                            "manual_delete",
+                            source,
                         )
                     });
                 }
@@ -3357,12 +3504,20 @@ impl CleanupCoordinator {
         let unit_system = self
             .db
             .with_conn(|conn| Ok(settings_repo::load_settings(conn)?.unit_system))?;
-        let explanation = build_permanent_delete_space_explanation(
-            deleted_files_count,
-            deleted_allocated_bytes,
-            volume_free_delta,
-            unit_system,
-        );
+        let explanation = match session.removal_mode {
+            ManualRemovalMode::RecycleBin => build_recycle_bin_space_explanation(
+                deleted_files_count,
+                deleted_allocated_bytes,
+                volume_free_delta,
+                unit_system,
+            ),
+            ManualRemovalMode::PermanentDelete => build_permanent_delete_space_explanation(
+                deleted_files_count,
+                deleted_allocated_bytes,
+                volume_free_delta,
+                unit_system,
+            ),
+        };
 
         let status = if was_interrupted {
             CleanupBatchStatus::Interrupted
@@ -3375,8 +3530,10 @@ impl CleanupCoordinator {
         let report = PermanentDeleteReport {
             deletion_id: deletion_id.clone(),
             volume_id: session.volume_id,
+            is_stable_volume_id,
             drive_display_name: vol_before.display_name,
             mount_point: vol_before.mount_point,
+            removal_mode: session.removal_mode,
             started_at,
             finished_at,
             status,
@@ -3389,6 +3546,7 @@ impl CleanupCoordinator {
             volume_free_bytes_after: volume_free_after,
             volume_free_delta_bytes: volume_free_delta,
             free_space_explanation: explanation,
+            recycle_bin_unavailable_paths,
             item_outcomes,
         };
 
@@ -3399,8 +3557,8 @@ impl CleanupCoordinator {
         self.logger.info(
             "cleanup.manual_delete",
             &format!(
-                "Manual delete {deletion_id} finished ({:?}): deleted={deleted_files_count}, skipped={skipped_files_count}, est_deleted_bytes={deleted_allocated_bytes}, measured_delta={:?}.",
-                status, volume_free_delta
+                "Manual {:?} {deletion_id} finished ({:?}): removed={deleted_files_count}, skipped={skipped_files_count}, est_bytes={deleted_allocated_bytes}, measured_delta={:?}.",
+                session.removal_mode, status, volume_free_delta
             ),
         );
 
@@ -3810,9 +3968,9 @@ impl CleanupCoordinator {
                             | CleanupFsError::AccessDenied(_) => {
                                 MoveItemSkipReason::ProtectedOrInvalidPath
                             }
-                            CleanupFsError::AlreadyExists | CleanupFsError::Io(_) => {
-                                MoveItemSkipReason::IoError
-                            }
+                            CleanupFsError::AlreadyExists
+                            | CleanupFsError::RecycleBinUnavailable(_)
+                            | CleanupFsError::Io(_) => MoveItemSkipReason::IoError,
                         };
                         item_outcomes.push(MovedItemOutcome {
                             candidate_id: verified.candidate.candidate_id.clone(),
@@ -4765,6 +4923,10 @@ mod tests {
         fixed_vol_id: String,
         fixed_mount: PathBuf,
         extra_volumes: Mutex<Vec<(PathBuf, String)>>,
+        mock_recycle_dir: Mutex<Option<PathBuf>>,
+        force_recycle_unavailable: Mutex<Option<String>>,
+        force_recycle_io_error: Mutex<Option<String>>,
+        permanent_delete_calls: Mutex<Vec<String>>,
     }
 
     impl TestableCleanupFs {
@@ -4786,7 +4948,27 @@ mod tests {
                 fixed_vol_id: vol_id.to_string(),
                 fixed_mount: mount_root,
                 extra_volumes: Mutex::new(Vec::new()),
+                mock_recycle_dir: Mutex::new(None),
+                force_recycle_unavailable: Mutex::new(None),
+                force_recycle_io_error: Mutex::new(None),
+                permanent_delete_calls: Mutex::new(Vec::new()),
             })
+        }
+
+        fn set_mock_recycle_dir(&self, dir: Option<PathBuf>) {
+            *self.mock_recycle_dir.lock().unwrap() = dir;
+        }
+
+        fn set_force_recycle_unavailable(&self, msg: Option<String>) {
+            *self.force_recycle_unavailable.lock().unwrap() = msg;
+        }
+
+        fn set_force_recycle_io_error(&self, msg: Option<String>) {
+            *self.force_recycle_io_error.lock().unwrap() = msg;
+        }
+
+        fn permanent_delete_call_count(&self) -> usize {
+            self.permanent_delete_calls.lock().unwrap().len()
         }
 
         fn mark_probe_io_error(&self, path: &Path) {
@@ -5276,6 +5458,10 @@ mod tests {
             path: &Path,
             expected: &VerifiedRegularFileTarget,
         ) -> Result<(), CleanupFsError> {
+            self.permanent_delete_calls
+                .lock()
+                .unwrap()
+                .push(normalize_win_path_key(path));
             self.deleted_attempts
                 .lock()
                 .unwrap()
@@ -5337,6 +5523,108 @@ mod tests {
             };
             self.inner
                 .delete_verified_regular_file(path, &inner_expected)
+        }
+
+        fn recycle_verified_target(
+            &self,
+            path: &Path,
+            expected: &VerifiedRecycleTarget,
+        ) -> Result<(), CleanupFsError> {
+            self.deleted_attempts
+                .lock()
+                .unwrap()
+                .push(normalize_win_path_key(path));
+            if let Some(reason) = self.force_recycle_unavailable.lock().unwrap().clone() {
+                return Err(CleanupFsError::RecycleBinUnavailable(reason));
+            }
+            if let Some(reason) = self.force_recycle_io_error.lock().unwrap().clone() {
+                return Err(CleanupFsError::Io(reason));
+            }
+            if let Some(sink_dir) = self.mock_recycle_dir.lock().unwrap().clone() {
+                // Verify target identity via real WindowsCleanupFs probes first, then move into
+                // isolated test Recycle Bin folder (keeping the developer's real Recycle Bin clean).
+                let mount_root = match expected {
+                    VerifiedRecycleTarget::RegularFile(f) => &f.mount_root,
+                    VerifiedRecycleTarget::Directory(d) => &d.mount_root,
+                };
+                self.verify_no_reparse_ancestors(path, mount_root)?;
+                let probe = self.inner.probe_entry(path, 4096, false)?;
+                if !probe.exists {
+                    return Err(CleanupFsError::NotFound);
+                }
+                if probe.is_reparse || probe.is_name_surrogate_reparse {
+                    return Err(CleanupFsError::ReparsePointDetected(
+                        path.display().to_string(),
+                    ));
+                }
+                let leaf = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "item".into());
+                fs::create_dir_all(&sink_dir).map_err(|e| CleanupFsError::Io(e.to_string()))?;
+                let dst = sink_dir.join(format!(
+                    "{}_{leaf}",
+                    Utc::now().timestamp_nanos_opt().unwrap_or(0)
+                ));
+                fs::rename(path, &dst).map_err(|e| CleanupFsError::Io(e.to_string()))?;
+                return Ok(());
+            }
+            let (real_vid, _) = match expected {
+                VerifiedRecycleTarget::RegularFile(f) => {
+                    self.inner.resolve_volume_for_path(&f.mount_root)?
+                }
+                VerifiedRecycleTarget::Directory(d) => {
+                    self.inner.resolve_volume_for_path(&d.mount_root)?
+                }
+            };
+            let translated = match expected {
+                VerifiedRecycleTarget::RegularFile(f) => {
+                    VerifiedRecycleTarget::RegularFile(VerifiedRegularFileTarget {
+                        volume_id: real_vid,
+                        ..f.clone()
+                    })
+                }
+                VerifiedRecycleTarget::Directory(d) => {
+                    VerifiedRecycleTarget::Directory(VerifiedDirectoryTarget {
+                        volume_id: real_vid,
+                        ..d.clone()
+                    })
+                }
+            };
+            self.inner.recycle_verified_target(path, &translated)
+        }
+
+        fn delete_verified_directory_tree(
+            &self,
+            path: &Path,
+            expected: &VerifiedDirectoryTarget,
+        ) -> Result<(), CleanupFsError> {
+            self.permanent_delete_calls
+                .lock()
+                .unwrap()
+                .push(normalize_win_path_key(path));
+            self.deleted_attempts
+                .lock()
+                .unwrap()
+                .push(normalize_win_path_key(path));
+            self.verify_no_reparse_ancestors(path, &expected.mount_root)?;
+            let (live_vid, live_mnt) = self.resolve_volume_for_path(path)?;
+            let (exp_vid, exp_mnt) = self.resolve_volume_for_path(&expected.mount_root)?;
+            if live_vid != expected.volume_id
+                || exp_vid != expected.volume_id
+                || normalize_win_path_key(&live_mnt) != normalize_win_path_key(&exp_mnt)
+            {
+                return Err(CleanupFsError::IdentityMismatch(
+                    "Simulated volume mismatch.".into(),
+                ));
+            }
+            let (real_vid, _) = self.inner.resolve_volume_for_path(&expected.mount_root)?;
+            let inner_expected = VerifiedDirectoryTarget {
+                volume_id: real_vid,
+                ..expected.clone()
+            };
+            self.inner
+                .delete_verified_directory_tree(path, &inner_expected)
         }
 
         fn pick_folder_dialog(&self, _title: &str) -> Option<PathBuf> {
@@ -9578,5 +9866,272 @@ mod tests {
         assert_eq!(fs_ops.delete_attempts_for(&user_file), 0);
         assert_eq!(fs_ops.move_attempts_for(&user_file), 0);
         assert_eq!(fs::read(&user_file).unwrap(), b"untouched-posix-user-file");
+    }
+
+    #[test]
+    fn direct_management_recycles_deletes_folders_standalone_apps_and_blocks_junction_to_protected_target(
+    ) {
+        use crate::domain::cleanup::{FileSafetyReasonCode, ManualRemovalMode};
+        use crate::platform::StaticSafetyEnvProvider;
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app_dir = temp.path().join("app_data");
+        let mount_d = temp.path().join("drive_d");
+        let mock_bin = temp.path().join("mock_recycle_bin");
+        let user_profile = mount_d.join("Users").join("TestUser");
+        let downloads = user_profile.join("Downloads");
+
+        // 1. Disposable personal file & subfolder (Recycle Bin + Permanent Delete + Cancel)
+        let personal_file = downloads.join("clip_to_recycle.mp4");
+        let personal_dir = downloads.join("old_exports");
+        let cancel_file = downloads.join("keep_on_cancel.txt");
+        fs::create_dir_all(&personal_dir).unwrap();
+        fs::write(&personal_file, vec![b'R'; 16_384]).unwrap();
+        fs::write(personal_dir.join("export_a.bin"), vec![b'E'; 8_192]).unwrap();
+        fs::write(&cancel_file, b"must-survive-cancel").unwrap();
+
+        // 2. Verified standalone / portable app folder on secondary drive (outside Known Folders!)
+        let portable_dir = mount_d.join("PortableTools").join("FastViewer");
+        fs::create_dir_all(portable_dir.join("plugins")).unwrap();
+        fs::write(portable_dir.join("FastViewer.exe"), b"MZ-portable-exe").unwrap();
+        fs::write(portable_dir.join("plugins").join("codec.dll"), b"dll-data").unwrap();
+
+        // 3. Registered installed app folder (MUST be blocked from raw file/folder deletion!)
+        let registered_app_dir = mount_d.join("InstalledSoftware").join("AcmeSuite");
+        fs::create_dir_all(&registered_app_dir).unwrap();
+        fs::write(
+            registered_app_dir.join("AcmeSuite.exe"),
+            b"MZ-installed-exe",
+        )
+        .unwrap();
+
+        // 4. Protected target on secondary drive + folder containing a REAL Windows NTFS junction
+        //    pointing to that protected directory!
+        let protected_win_dir = mount_d.join("Windows").join("System32");
+        fs::create_dir_all(&protected_win_dir).unwrap();
+        let protected_target_file = protected_win_dir.join("critical_driver.sys");
+        fs::write(&protected_target_file, b"windows-critical-bytes").unwrap();
+
+        let folder_with_junction = downloads.join("sneaky_folder_with_junction");
+        fs::create_dir_all(&folder_with_junction).unwrap();
+        fs::write(folder_with_junction.join("normal.txt"), b"ordinary").unwrap();
+        let junction_path = folder_with_junction.join("link_to_sys");
+        let mklink_ok = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_path.display().to_string(),
+                &protected_win_dir.display().to_string(),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !mklink_ok {
+            fs::create_dir_all(&junction_path).unwrap();
+        }
+
+        let vol_d = "vol:{direct-mgmt-d}";
+        let fs_ops = TestableCleanupFs::new(vol_d, mount_d.clone());
+        if !mklink_ok {
+            fs_ops.mark_as_reparse_junction(&junction_path);
+        }
+        fs_ops.set_mock_recycle_dir(Some(mock_bin.clone()));
+
+        let drives: Arc<dyn DriveProvider> =
+            Arc::new(MockDriveProvider::new(vec![make_mock_volume(
+                vol_d,
+                &mount_d,
+                120 * GIB,
+            )]));
+        let reader: Arc<dyn FsEntryReader> = Arc::new(WindowsFsEntryReader::new());
+        let scanner = Arc::new(ScanCoordinator::new(Arc::clone(&reader)));
+        let db = Arc::new(Database::open(app_dir.join("gravity.db")).unwrap());
+        let logger = Arc::new(BoundedLogger::new(app_dir.join("logs")).unwrap());
+        let coord = CleanupCoordinator::new(CleanupCoordinatorDeps {
+            db,
+            drives,
+            fs_reader: reader,
+            fs_ops: Arc::clone(&fs_ops) as Arc<dyn CleanupFsOps>,
+            scanner,
+            instance_guard: MockInstanceHandle::new_exclusive(),
+            app_local_data_dir: app_dir,
+            logger,
+        });
+
+        coord.set_safety_env_provider(Arc::new(StaticSafetyEnvProvider::new(
+            SafetyEnvironmentSnapshot {
+                os_family: HostOsFamily::Windows,
+                windows_dir: Some(mount_d.join("Windows")),
+                system_dir: Some(protected_win_dir.clone()),
+                current_user_profile_dir: Some(user_profile.clone()),
+                current_user_approved_known_dirs: vec![downloads.clone()],
+                ..Default::default()
+            },
+        )));
+        let reg_dir_clone = registered_app_dir.clone();
+        coord.set_registered_app_dirs_provider(Arc::new(move || vec![reg_dir_clone.clone()]));
+
+        // A. Cancellation revokes session and leaves file completely untouched!
+        let cancel_insp = coord
+            .inspect_manual_removal_targets(
+                vol_d,
+                &[cancel_file.display().to_string()],
+                ManualRemovalMode::RecycleBin,
+            )
+            .expect("inspect cancel target");
+        assert_eq!(cancel_insp.removable_count, 1);
+        assert_eq!(cancel_insp.removal_mode, ManualRemovalMode::RecycleBin);
+        coord.revoke_manual_sessions(Some(&cancel_insp.session_id), None);
+        assert!(coord
+            .execute_manual_delete(&cancel_insp.session_id)
+            .is_err());
+        assert!(cancel_file.exists());
+
+        // B. Recycle Bin unavailable NEVER silently permanently deletes — leaves file intact!
+        fs_ops.set_force_recycle_unavailable(Some(
+            "Windows Recycle Bin is disabled or unsupported on this volume.".into(),
+        ));
+        let unavail_insp = coord
+            .inspect_manual_removal_targets(
+                vol_d,
+                &[personal_file.display().to_string()],
+                ManualRemovalMode::RecycleBin,
+            )
+            .expect("inspect for recycle bin");
+        let unavail_report = coord
+            .execute_manual_delete(&unavail_insp.session_id)
+            .expect("returns structured skipped report");
+        assert_eq!(unavail_report.removal_mode, ManualRemovalMode::RecycleBin);
+        assert_eq!(unavail_report.deleted_files_count, 0);
+        assert_eq!(unavail_report.skipped_files_count, 1);
+        assert_eq!(unavail_report.recycle_bin_unavailable_paths.len(), 1);
+        assert_eq!(
+            unavail_report.item_outcomes[0].skip_reason,
+            Some(DeleteItemSkipReason::RecycleBinUnavailable)
+        );
+        assert!(
+            personal_file.exists(),
+            "file must stay untouched when Recycle Bin is unavailable"
+        );
+        assert_eq!(
+            fs_ops.permanent_delete_call_count(),
+            0,
+            "unavailable Recycle Bin must NEVER fall back to permanent deletion"
+        );
+
+        // B2. Unverified Recycle Bin outcome (e.g., item not verified inside $Recycle.Bin)
+        //     must NEVER be reported as success and NEVER trigger permanent deletion!
+        fs_ops.set_force_recycle_unavailable(None);
+        fs_ops.set_force_recycle_io_error(Some(
+            "Windows Recycle Bin did not confirm a verified Recycle Bin destination for this item."
+                .into(),
+        ));
+        let unverified_insp = coord
+            .inspect_manual_removal_targets(
+                vol_d,
+                &[personal_file.display().to_string()],
+                ManualRemovalMode::RecycleBin,
+            )
+            .expect("inspect for unverified recycle");
+        let unverified_report = coord
+            .execute_manual_delete(&unverified_insp.session_id)
+            .expect("returns structured error report");
+        assert_eq!(
+            unverified_report.removal_mode,
+            ManualRemovalMode::RecycleBin
+        );
+        assert_eq!(unverified_report.deleted_files_count, 0);
+        assert_eq!(unverified_report.skipped_files_count, 1);
+        assert!(unverified_report.recycle_bin_unavailable_paths.is_empty());
+        assert_eq!(
+            unverified_report.item_outcomes[0].skip_reason,
+            Some(DeleteItemSkipReason::IoError)
+        );
+        assert_eq!(
+            fs_ops.permanent_delete_call_count(),
+            0,
+            "unverified Recycle Bin failure must NEVER fall back to permanent deletion"
+        );
+        assert!(personal_file.exists());
+        fs_ops.set_force_recycle_io_error(None);
+
+        // C. Recycle Bin enabled moves personal file cleanly to Recycle Bin!
+        fs_ops.set_force_recycle_unavailable(None);
+        let recycle_insp = coord
+            .inspect_manual_removal_targets(
+                vol_d,
+                &[personal_file.display().to_string()],
+                ManualRemovalMode::RecycleBin,
+            )
+            .expect("inspect for recycle");
+        let recycle_report = coord
+            .execute_manual_delete(&recycle_insp.session_id)
+            .expect("recycle succeeds");
+        assert_eq!(recycle_report.deleted_files_count, 1);
+        assert_eq!(recycle_report.skipped_files_count, 0);
+        assert!(!personal_file.exists());
+
+        // D. Permanent deletion removes personal folder AND verified standalone portable app folder!
+        let folder_insp = coord
+            .inspect_manual_removal_targets(
+                vol_d,
+                &[
+                    personal_dir.display().to_string(),
+                    portable_dir.display().to_string(),
+                ],
+                ManualRemovalMode::PermanentDelete,
+            )
+            .expect("inspect folders for permanent delete");
+        assert_eq!(folder_insp.removable_count, 2);
+        assert_eq!(folder_insp.blocked_count, 0);
+        assert!(folder_insp
+            .eligible_targets
+            .iter()
+            .any(|t| t.reason_code == FileSafetyReasonCode::StandalonePortableApp));
+        let folder_report = coord
+            .execute_manual_delete(&folder_insp.session_id)
+            .expect("permanent folder delete succeeds");
+        assert_eq!(folder_report.deleted_files_count, 2);
+        assert!(!personal_dir.exists());
+        assert!(!portable_dir.exists());
+
+        // E. Backend MUST block:
+        //    1) Protected file (`D:\Windows\System32\critical_driver.sys`)
+        //    2) Folder containing a junction pointing to that protected folder!
+        //    3) Registered installed app directory (`D:\InstalledSoftware\AcmeSuite`)!
+        let blocked_insp = coord
+            .inspect_manual_removal_targets(
+                vol_d,
+                &[
+                    protected_target_file.display().to_string(),
+                    folder_with_junction.display().to_string(),
+                    registered_app_dir.display().to_string(),
+                ],
+                ManualRemovalMode::PermanentDelete,
+            )
+            .expect("blocked inspection returns excluded summary");
+        assert_eq!(blocked_insp.removable_count, 0);
+        assert_eq!(blocked_insp.blocked_count, 3);
+        assert!(blocked_insp.session_id.is_empty());
+        assert!(blocked_insp
+            .excluded_targets
+            .iter()
+            .any(|t| t.reason_code == FileSafetyReasonCode::ContainsProtectedItems));
+        assert!(blocked_insp
+            .excluded_targets
+            .iter()
+            .any(|t| t.reason_code == FileSafetyReasonCode::InstalledApplicationOrRuntime));
+
+        // Every blocked target AND the junction's protected target MUST survive untouched!
+        assert!(protected_target_file.exists());
+        assert_eq!(
+            fs::read(&protected_target_file).unwrap(),
+            b"windows-critical-bytes"
+        );
+        assert!(folder_with_junction.exists());
+        assert!(registered_app_dir.exists());
+        assert!(cancel_file.exists());
     }
 }

@@ -3,6 +3,10 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { App } from "./App";
 import {
+  setInstalledAppsServiceForTests,
+  useInstalledAppsStore,
+} from "./features/apps/installedAppsStore";
+import {
   setCleanupServiceForTests,
   useCleanupStore,
 } from "./features/cleanup/cleanupStore";
@@ -27,6 +31,7 @@ import type {
 import type { FileSafetyInspectionItem } from "./types/cleanup";
 import type { VolumeInfo } from "./types/drive";
 import type { ExplorerListingResponse } from "./types/explorer";
+import type { UninstallTrackingSession } from "./types/installedApps";
 import { compareEstimateWithWindowsUsed, type ScanSummary } from "./types/scan";
 import { DEFAULT_USER_SETTINGS } from "./types/settings";
 
@@ -35,6 +40,7 @@ const INITIAL_DETECTIVE_STATE = useDetectiveStore.getState();
 const INITIAL_MONITORING_STORE_STATE = useMonitoringStore.getState();
 const INITIAL_CLEANUP_STORE_STATE = useCleanupStore.getState();
 const INITIAL_MANUAL_DELETE_STORE_STATE = useManualDeleteStore.getState();
+const INITIAL_INSTALLED_APPS_STORE_STATE = useInstalledAppsStore.getState();
 const INITIAL_SUMMARY_STORE_STATE = useSummaryStore.getState();
 
 const READY_DRIVE_C: VolumeInfo = {
@@ -241,6 +247,7 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
     useScanStore.setState({
       activeScan: null,
       finishedScanIds: {},
+      finishedSummariesById: {},
       usableSummariesByVolume: {},
       lastAttemptByVolume: {},
       loadingSummaryByVolume: {},
@@ -486,6 +493,58 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
         keyError: null,
         loadSummaryForVolume: async () => {},
         loadProviderStatus: async () => {},
+      },
+      true,
+    );
+
+    setInstalledAppsServiceForTests({
+      listInstalledApps: async () => ({
+        supported: true,
+        unsupportedReason: null,
+        generatedAt: "2026-12-16T10:00:00.000Z",
+        entries: [],
+        protectedOrFilteredCount: 0,
+        warnings: [],
+      }),
+      getActiveUninstallSession: async () => null,
+      startUninstallHandoff: async () => {
+        throw new Error("Unexpected startUninstallHandoff in App.test");
+      },
+      retryUninstallHandoff: async () => {
+        throw new Error("Unexpected retryUninstallHandoff in App.test");
+      },
+      bindUninstallRescan: async () => {
+        throw new Error("Unexpected bindUninstallRescan in App.test");
+      },
+      completeUninstallMeasurement: async () => {
+        throw new Error("Unexpected completeUninstallMeasurement in App.test");
+      },
+      cancelUninstallSession: async () => {
+        throw new Error("Unexpected cancelUninstallSession in App.test");
+      },
+    });
+
+    useInstalledAppsStore.setState(
+      {
+        ...INITIAL_INSTALLED_APPS_STORE_STATE,
+        supported: true,
+        unsupportedReason: null,
+        entries: [],
+        protectedOrFilteredCount: 0,
+        warnings: [],
+        generatedAt: null,
+        isLoading: false,
+        hasLoaded: true,
+        error: null,
+        listSeq: 0,
+        reviewingEntry: null,
+        activeSession: null,
+        isStartingHandoff: false,
+        isRetryingHandoff: false,
+        isCompletingMeasurement: false,
+        rescanWait: null,
+        sessionSeq: 0,
+        sessionError: null,
       },
       true,
     );
@@ -5930,5 +5989,1555 @@ describe("GRAVITY desktop shell, Phase 02 scanner UI, and pages", () => {
     expect(
       screen.getByLabelText("Optional AI provider API key"),
     ).not.toBeDisabled();
+  });
+
+  it("supports Apps & games discovery, Xbox handoff on D: with launcher on C:, upgraded folder button vs lookalike folder, and reclaimed space measurement", async () => {
+    const user = userEvent.setup();
+    const GIB = 1024 ** 3;
+    const driveD: VolumeInfo = {
+      volumeId: "vol:{d0000000-0000-0000-0000-000000000004}",
+      stableIdKind: "volume_guid",
+      isStableId: true,
+      driveLetter: "D",
+      mountPoint: "D:\\",
+      label: "Games",
+      displayName: "Games (D:)",
+      fileSystem: "NTFS",
+      driveType: "fixed",
+      isRemovable: false,
+      status: "ready",
+      capacity: {
+        totalBytes: 1000 * GIB,
+        usedBytes: 960 * GIB,
+        freeBytes: 40 * GIB,
+        availableFreeBytes: 40 * GIB,
+        percentUsed: 96,
+        hasQuotaRestriction: false,
+      },
+      callerAvailableFreeBytes: 40 * GIB,
+      unavailableReason: null,
+      statusMessage: null,
+      observedAt: "2026-12-16T10:00:00Z",
+    };
+
+    const scanD: ScanSummary = {
+      ...SAMPLE_SCAN_SUMMARY_C,
+      scanId: "scan-d-initial",
+      volumeId: driveD.volumeId,
+      mountPointAtScan: "D:\\",
+    };
+
+    const codEntry = {
+      appId: "game:steam:1938090",
+      displayName: "Call of Duty",
+      publisher: "Activision",
+      displayVersion: "1.42",
+      kind: "managed_game" as const,
+      launcher: "steam" as const,
+      launcherDisplayName: "Steam",
+      actionLabel: "Uninstall through Steam",
+      routeKind: "steam_uninstall" as const,
+      routeSummary: "Steam uninstall dialog",
+      canUninstall: true,
+      uninstallUnavailableReason: null,
+      launcherAvailable: true,
+      handoffInstructions:
+        'GRAVITY will open Steam\'s official uninstall confirmation dialog directly for "Call of Duty" on Games (D:), then rescan Games (D:).',
+      installLocation: "D:\\SteamLibrary\\steamapps\\common\\Call of Duty",
+      volumeId: driveD.volumeId,
+      driveLabel: "Games (D:)",
+      launcherDriveLabel: "System (C:)",
+      estimatedOnDiskBytes: 18 * GIB,
+      sizeScanId: scanD.scanId,
+      stableExternalId: "1938090",
+      locationNote: null,
+    };
+
+    const xboxStoreEntry = {
+      appId: "game:xbox:38985ca0.corebase",
+      displayName: "Halo Infinite (Xbox)",
+      publisher: "Xbox Game Studios",
+      displayVersion: "1.0",
+      kind: "managed_game" as const,
+      launcher: "xbox" as const,
+      launcherDisplayName: "Xbox",
+      actionLabel: "Uninstall unavailable",
+      routeKind: "unsupported_route" as const,
+      routeSummary: "Uninstall unavailable",
+      canUninstall: false,
+      uninstallUnavailableReason:
+        "Direct uninstall is disabled for Xbox and Microsoft Store games to protect local game saves and personal data: Windows Package Manager (RemovePackageAsync) deletes local package AppData and restricts PreserveApplicationData to development-mode packages.",
+      launcherAvailable: false,
+      handoffInstructions:
+        "Uninstall inside the Xbox app to protect local saves; GRAVITY keeps its folder protected from raw deletion.",
+      installLocation: "D:\\XboxGames\\Halo Infinite",
+      volumeId: driveD.volumeId,
+      driveLabel: "Games (D:)",
+      launcherDriveLabel: "System (C:)",
+      estimatedOnDiskBytes: 60 * GIB,
+      sizeScanId: scanD.scanId,
+      stableExternalId: "38985CA0.Halo",
+      locationNote: null,
+    };
+
+    const sevenZipEntry = {
+      appId: "winapp:hklm64:7-zip",
+      displayName: "7-Zip 24.08",
+      publisher: "Igor Pavlov",
+      displayVersion: "24.08",
+      kind: "windows_app" as const,
+      launcher: "windows_app" as const,
+      launcherDisplayName: "Windows App",
+      actionLabel: "Uninstall",
+      routeKind: "verified_vendor_uninstaller" as const,
+      routeSummary: "Official app uninstaller",
+      canUninstall: true,
+      uninstallUnavailableReason: null,
+      launcherAvailable: true,
+      handoffInstructions:
+        'GRAVITY will start the official uninstaller for "7-Zip 24.08" directly. Follow its confirmation dialog, then GRAVITY will rescan System (C:).',
+      installLocation: "C:\\Program Files\\7-Zip",
+      volumeId: READY_DRIVE_C.volumeId,
+      driveLabel: "System (C:)",
+      launcherDriveLabel: null,
+      estimatedOnDiskBytes: 12 * 1024 * 1024,
+      sizeScanId: SAMPLE_SCAN_SUMMARY_C.scanId,
+      stableExternalId: "7-Zip",
+      locationNote: null,
+    };
+
+    const unknownLocEntry = {
+      appId: "winapp:hkcu:notepadpp",
+      displayName: "Notepad++",
+      publisher: "Don Ho",
+      displayVersion: "8.7",
+      kind: "windows_app" as const,
+      launcher: "windows_app" as const,
+      launcherDisplayName: "Windows App",
+      actionLabel: "Uninstall",
+      routeKind: "unsupported_route" as const,
+      routeSummary: "Uninstall unavailable",
+      canUninstall: false,
+      uninstallUnavailableReason:
+        "No verified non-shell uninstaller executable was registered for Notepad++.",
+      launcherAvailable: false,
+      handoffInstructions:
+        "GRAVITY cannot invoke an unverified or missing uninstaller command.",
+      installLocation: null,
+      volumeId: null,
+      driveLabel: null,
+      launcherDriveLabel: null,
+      estimatedOnDiskBytes: null,
+      sizeScanId: null,
+      stableExternalId: "Notepad++",
+      locationNote: "Location unknown — Windows did not register an install folder.",
+    };
+
+    const startedHandoffAppIds: string[] = [];
+    const boundScanIds: string[] = [];
+    const rescannedVolumeIds: string[] = [];
+
+    setInstalledAppsServiceForTests({
+      listInstalledApps: async () => ({
+        supported: true,
+        unsupportedReason: null,
+        generatedAt: "2026-12-16T10:00:00Z",
+        entries: [codEntry, xboxStoreEntry, sevenZipEntry, unknownLocEntry],
+        protectedOrFilteredCount: 14,
+        warnings: [],
+      }),
+      getActiveUninstallSession: async () => null,
+      startUninstallHandoff: async (appId) => {
+        startedHandoffAppIds.push(appId);
+        return {
+          sessionId: "uninstall-cod-1",
+          appId: codEntry.appId,
+          displayName: codEntry.displayName,
+          launcher: "steam",
+          launcherDisplayName: "Steam",
+          actionLabel: codEntry.actionLabel,
+          routeKind: "steam_uninstall",
+          handoffInstructions: codEntry.handoffInstructions,
+          installLocation: codEntry.installLocation,
+          status: "awaiting_return",
+          handoffLaunched: true,
+          handoffError: null,
+          baseline: {
+            volumeId: driveD.volumeId,
+            isStableVolumeId: true,
+            mountPointAtStart: "D:\\",
+            driveLabel: "Games (D:)",
+            capturedAt: "2026-12-16T10:00:00.000Z",
+            freeBytesBefore: 40 * GIB,
+            totalBytesBefore: 1000 * GIB,
+            baselineUnavailableReason: null,
+            appEstimatedOnDiskBytes: 18 * GIB,
+          },
+          measurement: null,
+          issueKind: null,
+          issueMessage: null,
+          retryable: true,
+          updatedAt: "2026-12-16T10:00:00.000Z",
+        };
+      },
+      retryUninstallHandoff: async () => {
+        throw new Error("not expected");
+      },
+      bindUninstallRescan: async (sessionId, scanId) => {
+        boundScanIds.push(scanId);
+        return {
+          sessionId,
+          appId: codEntry.appId,
+          displayName: codEntry.displayName,
+          launcher: "steam",
+          launcherDisplayName: "Steam",
+          actionLabel: codEntry.actionLabel,
+          routeKind: "steam_uninstall",
+          handoffInstructions: codEntry.handoffInstructions,
+          installLocation: codEntry.installLocation,
+          status: "rescanning",
+          handoffLaunched: true,
+          handoffError: null,
+          baseline: {
+            volumeId: driveD.volumeId,
+            isStableVolumeId: true,
+            mountPointAtStart: "D:\\",
+            driveLabel: "Games (D:)",
+            capturedAt: "2026-12-16T10:00:00.000Z",
+            freeBytesBefore: 40 * GIB,
+            totalBytesBefore: 1000 * GIB,
+            baselineUnavailableReason: null,
+            appEstimatedOnDiskBytes: 18 * GIB,
+          },
+          measurement: null,
+          issueKind: null,
+          issueMessage: null,
+          retryable: true,
+          updatedAt: "2026-12-16T10:04:00.000Z",
+        };
+      },
+      completeUninstallMeasurement: async (req) => ({
+        sessionId: req.sessionId,
+        appId: codEntry.appId,
+        displayName: codEntry.displayName,
+        launcher: "steam",
+        launcherDisplayName: "Steam",
+        actionLabel: codEntry.actionLabel,
+        routeKind: "steam_uninstall",
+        handoffInstructions: codEntry.handoffInstructions,
+        installLocation: codEntry.installLocation,
+        status: "measured",
+        handoffLaunched: true,
+        handoffError: null,
+        baseline: {
+          volumeId: driveD.volumeId,
+          isStableVolumeId: true,
+          mountPointAtStart: "D:\\",
+          driveLabel: "Games (D:)",
+          capturedAt: "2026-12-16T10:00:00.000Z",
+          freeBytesBefore: 40 * GIB,
+          totalBytesBefore: 1000 * GIB,
+          baselineUnavailableReason: null,
+          appEstimatedOnDiskBytes: 18 * GIB,
+        },
+        measurement: {
+          measuredAt: "2026-12-16T10:05:00.000Z",
+          rescanScanId: req.rescanScanId ?? "scan-d-after",
+          rescanWasPartial: false,
+          rescanCoverageNote: null,
+          volumeId: driveD.volumeId,
+          mountPointAtFinish: "D:\\",
+          freeBytesBefore: 40 * GIB,
+          freeBytesAfter: 58 * GIB,
+          freeSpaceDeltaBytes: 18 * GIB,
+          totalBytesAfter: 1000 * GIB,
+          completionVerification: "no_longer_detected",
+          verificationLabel: "Uninstall status unverified",
+          localPresenceNote:
+            '"Call of Duty" is no longer listed in local Windows/launcher records; Xbox does not send a separate completion confirmation to GRAVITY.',
+          otherActivityNote:
+            "Other disk activity (Windows updates, browser caches, downloads, or shadow copies) can also affect this volume's free space.",
+        },
+        issueKind: null,
+        issueMessage: null,
+        retryable: true,
+        updatedAt: "2026-12-16T10:05:00.000Z",
+      }),
+      cancelUninstallSession: async (sessionId) => ({
+        sessionId,
+        appId: codEntry.appId,
+        displayName: codEntry.displayName,
+        launcher: "steam",
+        launcherDisplayName: "Steam",
+        actionLabel: codEntry.actionLabel,
+        routeKind: "steam_uninstall",
+        handoffInstructions: codEntry.handoffInstructions,
+        installLocation: codEntry.installLocation,
+        status: "cancelled",
+        handoffLaunched: true,
+        handoffError: null,
+        baseline: null,
+        measurement: null,
+        issueKind: null,
+        issueMessage: null,
+        retryable: false,
+        updatedAt: "2026-12-16T10:06:00.000Z",
+      }),
+    });
+
+    useInstalledAppsStore.setState({ hasLoaded: false, entries: [] });
+    useDriveStore.setState({
+      volumes: [READY_DRIVE_C, driveD],
+      selectedVolumeId: driveD.volumeId,
+      selectedVolume: driveD,
+      selectVolume: async (volId) => {
+        const next = [READY_DRIVE_C, driveD].find((v) => v.volumeId === volId) ?? driveD;
+        useDriveStore.setState({ selectedVolumeId: next.volumeId, selectedVolume: next });
+      },
+      refreshActiveVolume: async () => {},
+    });
+
+    const makeFolderListing = (dirId: number, currentPath: string, name: string): ExplorerListingResponse => ({
+      scanId: scanD.scanId,
+      volumeId: driveD.volumeId,
+      currentDirId: dirId,
+      parentDirId: 0,
+      currentPath,
+      breadcrumbs: [
+        { dirId: 0, name: "D:\\" },
+        { dirId, name },
+      ],
+      dirTotalAllocatedBytes: 18 * GIB,
+      dirTotalLogicalBytes: 18 * GIB,
+      dirTotalFilesCount: 1,
+      dirTotalFoldersCount: 0,
+      dirTotalSkippedCount: 0,
+      filteredAllocatedBytes: 18 * GIB,
+      filteredLogicalBytes: 18 * GIB,
+      filteredFilesCount: 1,
+      categoryBreakdown: [],
+      treemapTiles: [],
+      offset: 0,
+      limit: 200,
+      totalMeasuredItems: 1,
+      totalSkippedItems: 0,
+      revealedIndex: null,
+      items: [],
+    });
+
+    useScanStore.setState({
+      usableSummariesByVolume: {
+        [READY_DRIVE_C.volumeId]: SAMPLE_SCAN_SUMMARY_C,
+        [driveD.volumeId]: scanD,
+      },
+      lastAttemptByVolume: {
+        [READY_DRIVE_C.volumeId]: SAMPLE_SCAN_SUMMARY_C,
+        [driveD.volumeId]: scanD,
+      },
+      startScan: async (volId) => {
+        rescannedVolumeIds.push(volId);
+        const finished: ScanSummary = {
+          ...scanD,
+          scanId: "scan-d-after",
+          volumeId: volId,
+        };
+        useScanStore.setState((prev) => ({
+          activeScan: null,
+          finishedScanIds: { ...prev.finishedScanIds, [finished.scanId]: true },
+          lastAttemptByVolume: { ...prev.lastAttemptByVolume, [volId]: finished },
+          usableSummariesByVolume: { ...prev.usableSummariesByVolume, [volId]: finished },
+        }));
+      },
+    });
+
+    // Start in Files viewing a lookalike folder first: NO executable uninstall button!
+    useNavigationStore.setState({ activePage: "explorer" });
+    useExplorerStore.setState({
+      viewsByVolume: {
+        [driveD.volumeId]: {
+          scanId: scanD.scanId,
+          currentDirId: 5,
+          pendingRootEntryName: null,
+          categoryFilter: null,
+          sortField: "estimated_bytes",
+          sortDirection: "desc",
+          windowOffset: 0,
+          highlightedKey: null,
+          revealRequest: null,
+          mapNotice: null,
+          listing: makeFolderListing(5, "D:\\XboxGames\\LookalikeFolder", "LookalikeFolder"),
+          items: [],
+          isLoading: false,
+          isLoadingMore: false,
+          isLoadingEarlier: false,
+          error: null,
+        },
+      },
+      syncVolumeScan: async () => {},
+    });
+
+    render(<App />);
+
+    // Lookalike folder shows read-only guidance text only — ZERO Uninstall button!
+    expect(
+      await screen.findByText(/To uninstall LookalikeFolder, use the Xbox app/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^Uninstall$/i }),
+    ).not.toBeInTheDocument();
+
+    // Switch to verified `D:\SteamLibrary\steamapps\common\Call of Duty` folder -> upgrades to actionable button!
+    act(() => {
+      useExplorerStore.setState({
+        viewsByVolume: {
+          [driveD.volumeId]: {
+            ...useExplorerStore.getState().viewsByVolume[driveD.volumeId]!,
+            currentDirId: 6,
+            listing: makeFolderListing(
+              6,
+              "D:\\SteamLibrary\\steamapps\\common\\Call of Duty",
+              "Call of Duty",
+            ),
+          },
+        },
+      });
+    });
+    expect(
+      (await screen.findAllByRole("button", { name: /^Uninstall through Steam$/i })).length,
+    ).toBeGreaterThan(0);
+
+    // Open Apps & games tab -> shows D: filtered by default, with separate launcher drive note!
+    await user.click(screen.getByRole("button", { name: /^Apps & games$/i }));
+    const appsView = await screen.findByTestId("apps-games-view");
+    expect(within(appsView).getByText("Call of Duty")).toBeInTheDocument();
+    expect(within(appsView).getByText(/Steam on System \(C:\)/i)).toBeInTheDocument();
+    expect(within(appsView).getByText("Halo Infinite (Xbox)")).toBeInTheDocument();
+    const xboxRow = within(appsView).getByTestId(
+      `installed-app-row-${xboxStoreEntry.appId}`,
+    );
+    expect(
+      within(xboxRow).getByRole("button", { name: /Uninstall unavailable/i }),
+    ).toBeDisabled();
+    expect(
+      within(xboxRow).getByTestId(
+        `uninstall-unavailable-reason-${xboxStoreEntry.appId}`,
+      ),
+    ).toHaveTextContent(/protect local game saves/i);
+    expect(within(appsView).getByText(/14 system components/i)).toBeInTheDocument();
+
+    // Switch filter to All drives -> shows 7-Zip (direct official uninstaller, NO Windows Settings!) & Notepad++ (Location unknown / Uninstall unavailable)
+    await user.selectOptions(
+      within(appsView).getByLabelText("Filter apps by drive"),
+      "all",
+    );
+    expect(within(appsView).getByText("7-Zip 24.08")).toBeInTheDocument();
+    expect(
+      within(appsView).queryByRole("button", {
+        name: /Windows Settings/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(appsView).getAllByRole("button", {
+        name: /^Uninstall($| through Steam$)/i,
+      }).length,
+    ).toBe(2);
+    expect(within(appsView).getByText("Notepad++")).toBeInTheDocument();
+    expect(
+      within(appsView).getAllByRole("button", { name: /Uninstall unavailable/i })
+        .length,
+    ).toBe(2);
+    expect(
+      within(appsView).getByTestId(
+        `uninstall-unavailable-reason-${unknownLocEntry.appId}`,
+      ),
+    ).toHaveTextContent(/No verified non-shell uninstaller/i);
+    expect(within(appsView).getByText("Location unknown")).toBeInTheDocument();
+    expect(within(appsView).getByText("Size unavailable")).toBeInTheDocument();
+
+    // Click Uninstall through Steam on Call of Duty -> review opens with Cancel focused; Cancel makes zero backend calls
+    const codRow = within(appsView).getByTestId(`installed-app-row-${codEntry.appId}`);
+    await user.click(
+      within(codRow).getByRole("button", { name: /^Uninstall through Steam$/i }),
+    );
+    const modal = await screen.findByTestId("uninstall-review-modal");
+    const cancelBtn = within(modal).getByRole("button", { name: /^Cancel$/i });
+    expect(cancelBtn).toHaveFocus();
+    await user.click(cancelBtn);
+    expect(screen.queryByTestId("uninstall-review-modal")).not.toBeInTheDocument();
+    expect(startedHandoffAppIds).toEqual([]);
+
+    // Reopen review and confirm direct uninstall -> tracking banner appears with Done & Cancel tracking
+    await user.click(
+      within(codRow).getByRole("button", { name: /^Uninstall through Steam$/i }),
+    );
+    const modal2 = await screen.findByTestId("uninstall-review-modal");
+    await user.click(
+      within(modal2).getByRole("button", { name: /^Uninstall through Steam$/i }),
+    );
+    expect(startedHandoffAppIds).toEqual([codEntry.appId]);
+
+    const banner = await screen.findByTestId("uninstall-tracking-banner");
+    expect(within(banner).getByText(/Tracked: Games \(D:\)/i)).toBeInTheDocument();
+    expect(within(banner).getByText(/40\.00 GB/)).toBeInTheDocument();
+
+    // Switch drive picker to C: while tracking -> Done must STILL rescan D:'s original volumeId!
+    act(() => {
+      useDriveStore.setState({
+        selectedVolumeId: READY_DRIVE_C.volumeId,
+        selectedVolume: READY_DRIVE_C,
+      });
+    });
+    expect(
+      within(banner).getByText(/space tracking remains bound to/i),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(banner).getByRole("button", {
+        name: /Done .* Rescan and check space/i,
+      }),
+    );
+
+    expect(rescannedVolumeIds).toEqual([driveD.volumeId]);
+    expect(boundScanIds).toEqual(["scan-d-after"]);
+    expect(await screen.findByTestId("uninstall-measured-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("uninstall-free-before")).toHaveTextContent("40.00 GB");
+    expect(screen.getByTestId("uninstall-free-after")).toHaveTextContent("58.00 GB");
+    expect(screen.getByTestId("uninstall-free-delta")).toHaveTextContent(
+      "+18.00 GB (18.00 GB more free)",
+    );
+    expect(
+      screen.getByTestId("uninstall-status-unverified-badge"),
+    ).toHaveTextContent("Uninstall status unverified");
+    expect(screen.getByText(/Other disk activity/i)).toBeInTheDocument();
+  });
+
+  it("renders missing launcher retry, negative free-space delta, volume mismatch, and Cancel tracking honestly", async () => {
+    const user = userEvent.setup();
+    const GIB = 1024 ** 3;
+    const cancelledIds: string[] = [];
+
+    setInstalledAppsServiceForTests({
+      listInstalledApps: async () => ({
+        supported: true,
+        unsupportedReason: null,
+        generatedAt: "2026-12-16T10:00:00Z",
+        entries: [],
+        protectedOrFilteredCount: 0,
+        warnings: [],
+      }),
+      getActiveUninstallSession: async () => null,
+      startUninstallHandoff: async () => {
+        throw new Error("not expected");
+      },
+      retryUninstallHandoff: async (sessionId) => ({
+        sessionId,
+        appId: "game:steam:1938090",
+        displayName: "Call of Duty",
+        launcher: "steam",
+        launcherDisplayName: "Steam",
+        actionLabel: "Uninstall through Steam",
+        routeKind: "steam_uninstall",
+        handoffInstructions: "Open Manage → Uninstall in Steam.",
+        installLocation: "D:\\SteamLibrary\\steamapps\\common\\Call of Duty HQ",
+        status: "awaiting_return",
+        handoffLaunched: true,
+        handoffError: null,
+        baseline: {
+          volumeId: "vol-d",
+          isStableVolumeId: true,
+          mountPointAtStart: "D:\\",
+          driveLabel: "Games (D:)",
+          capturedAt: "2026-12-16T10:00:00.000Z",
+          freeBytesBefore: 40 * GIB,
+          totalBytesBefore: 1000 * GIB,
+          baselineUnavailableReason: null,
+          appEstimatedOnDiskBytes: null,
+        },
+        measurement: null,
+        issueKind: null,
+        issueMessage: null,
+        retryable: true,
+        updatedAt: "2026-12-16T10:01:00.000Z",
+      }),
+      bindUninstallRescan: async () => {
+        throw new Error("not expected");
+      },
+      completeUninstallMeasurement: async () => {
+        throw new Error("not expected");
+      },
+      cancelUninstallSession: async (sessionId) => {
+        cancelledIds.push(sessionId);
+        return {
+          sessionId,
+          appId: "game:steam:1938090",
+          displayName: "Call of Duty",
+          launcher: "steam",
+          launcherDisplayName: "Steam",
+          actionLabel: "Uninstall through Steam",
+          routeKind: "steam_uninstall",
+          handoffInstructions: "Open Manage → Uninstall in Steam.",
+          installLocation: null,
+          status: "cancelled",
+          handoffLaunched: false,
+          handoffError: null,
+          baseline: null,
+          measurement: null,
+          issueKind: null,
+          issueMessage: null,
+          retryable: false,
+          updatedAt: "2026-12-16T10:03:00.000Z",
+        };
+      },
+    });
+
+    // 1. Failed launcher handoff -> retryable button + preserved baseline
+    useInstalledAppsStore.setState({
+      activeSession: {
+        sessionId: "uninstall-retry-1",
+        appId: "game:steam:1938090",
+        displayName: "Call of Duty",
+        launcher: "steam",
+        launcherDisplayName: "Steam",
+        actionLabel: "Uninstall through Steam",
+        routeKind: "steam_uninstall",
+        handoffInstructions: "Open Manage → Uninstall in Steam.",
+        installLocation: "D:\\SteamLibrary\\steamapps\\common\\Call of Duty HQ",
+        status: "handoff_failed",
+        handoffLaunched: false,
+        handoffError: "Steam handler is missing. Open Steam manually or retry.",
+        baseline: {
+          volumeId: "vol-d",
+          isStableVolumeId: true,
+          mountPointAtStart: "D:\\",
+          driveLabel: "Games (D:)",
+          capturedAt: "2026-12-16T10:00:00.000Z",
+          freeBytesBefore: 40 * GIB,
+          totalBytesBefore: 1000 * GIB,
+          baselineUnavailableReason: null,
+          appEstimatedOnDiskBytes: null,
+        },
+        measurement: null,
+        issueKind: null,
+        issueMessage: null,
+        retryable: true,
+        updatedAt: "2026-12-16T10:00:00.000Z",
+      },
+    });
+
+    render(<App />);
+    const banner = await screen.findByTestId("uninstall-tracking-banner");
+    expect(within(banner).getByText(/Steam handler is missing/i)).toBeInTheDocument();
+    await user.click(
+      within(banner).getByRole("button", { name: /Retry uninstall/i }),
+    );
+    expect(
+      await within(banner).findByRole("button", {
+        name: /Done .* Rescan and check space/i,
+      }),
+    ).toBeInTheDocument();
+
+    // 2. Negative free-space delta (-2.00 GB) displayed honestly
+    act(() => {
+      useInstalledAppsStore.setState({
+        activeSession: {
+          ...useInstalledAppsStore.getState().activeSession!,
+          status: "measured",
+          measurement: {
+            measuredAt: "2026-12-16T10:02:00.000Z",
+            rescanScanId: "scan-neg",
+            rescanWasPartial: true,
+            rescanCoverageNote:
+              "This rescan finished as a partial scan because some folders could not be read; the free-space figures come directly from Windows while the folder tree may be incomplete.",
+            volumeId: "vol-d",
+            mountPointAtFinish: "D:\\",
+            freeBytesBefore: 40 * GIB,
+            freeBytesAfter: 38 * GIB,
+            freeSpaceDeltaBytes: -(2 * GIB),
+            totalBytesAfter: 1000 * GIB,
+            completionVerification: "still_detected",
+            verificationLabel: "Uninstall status unverified",
+            localPresenceNote: '"Call of Duty" still appears in local records.',
+            otherActivityNote: "Other disk activity can affect free space.",
+          },
+        },
+      });
+    });
+    expect(screen.getByTestId("uninstall-free-delta")).toHaveTextContent(
+      "-2.00 GB (2.00 GB less free)",
+    );
+    expect(screen.getByTestId("uninstall-partial-scan-badge")).toHaveTextContent(
+      "Partial scan",
+    );
+    expect(screen.getByTestId("uninstall-partial-scan-note")).toHaveTextContent(
+      /partial scan/i,
+    );
+
+    // 3. Volume identity changed -> honest retryable error, zero fabricated measurement
+    act(() => {
+      useInstalledAppsStore.setState({
+        activeSession: {
+          ...useInstalledAppsStore.getState().activeSession!,
+          status: "measurement_incomplete",
+          measurement: null,
+          issueKind: "volume_identity_changed",
+          issueMessage:
+            "D:\\ now points to a different volume than when uninstall tracking started.",
+          retryable: true,
+        },
+      });
+    });
+    expect(
+      screen.getByText(/now points to a different volume/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("uninstall-measured-panel"),
+    ).not.toBeInTheDocument();
+
+    // 4. Cancel tracking revokes session and removes banner cleanly
+    await user.click(
+      within(banner).getByRole("button", { name: /Cancel tracking/i }),
+    );
+    expect(cancelledIds).toEqual(["uninstall-retry-1"]);
+    expect(
+      screen.queryByTestId("uninstall-tracking-banner"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides Windows Apps & games uninstall controls on Linux and macOS while keeping read-only inspection", async () => {
+    const linuxVol: VolumeInfo = {
+      volumeId: "linux:uuid:root-1",
+      stableIdKind: "volume_guid",
+      isStableId: true,
+      driveLetter: null,
+      mountPoint: "/",
+      label: "Linux Root",
+      displayName: "Linux Root (/)",
+      fileSystem: "ext4",
+      driveType: "fixed",
+      isRemovable: false,
+      status: "ready",
+      capacity: {
+        totalBytes: 256 * 1024 ** 3,
+        usedBytes: 120 * 1024 ** 3,
+        freeBytes: 136 * 1024 ** 3,
+        availableFreeBytes: 128 * 1024 ** 3,
+        percentUsed: 46.8,
+        hasQuotaRestriction: false,
+      },
+      callerAvailableFreeBytes: 128 * 1024 ** 3,
+      unavailableReason: null,
+      statusMessage: null,
+      observedAt: "2026-12-16T10:00:00Z",
+    };
+
+    useSettingsStore.setState({
+      appInfo: {
+        appName: "GRAVITY — Intelligent Storage Detective",
+        tagline: "Every gigabyte has a story.",
+        version: "1.3.0",
+        phase: "v1.3.0",
+        databasePath: "/home/user/.local/share/com.gravity.storagedetective/gravity.db",
+        logDirectory: "/home/user/.local/share/com.gravity.storagedetective/logs",
+        schemaVersion: 10,
+        telemetryEnabled: false,
+        osPlatform: "linux",
+        capabilities: {
+          osFamily: "linux",
+          arch: "x86_64",
+          pathSeparator: "/",
+          defaultCaseSensitivePaths: true,
+          supportsVerifiedManualDelete: false,
+          supportsVerifiedCleanupDelete: false,
+          supportsVerifiedQuarantine: false,
+          supportsWindowsAppUninstall: false,
+          supportsReadOnlyCleanupInspection: true,
+          supportsSystemTray: true,
+          supportsSecureAiKeyStore: true,
+          osDisplayName: "Linux",
+          fileManagerName: "File Manager",
+          revealActionLabel: "Show in File Manager",
+          trashName: "Trash",
+          destructiveReadOnlyReason: "Read-only on Linux.",
+        },
+      },
+      isLoaded: true,
+    });
+    useDriveStore.setState({
+      volumes: [linuxVol],
+      selectedVolumeId: linuxVol.volumeId,
+      selectedVolume: linuxVol,
+    });
+    useNavigationStore.setState({ activePage: "explorer" });
+
+    render(<App />);
+    expect(
+      await screen.findByTestId("platform-readonly-files-banner"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Apps & games/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Uninstall in Windows Settings/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Delete permanently/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("ignores an existing finished scan on Done rescan, exits spinner with Retry rescan on bind failure, and measures once on retry", async () => {
+    const user = userEvent.setup();
+    const GIB = 1024 ** 3;
+    const driveD: VolumeInfo = {
+      ...READY_DRIVE_C,
+      volumeId: "vol-d-race",
+      driveLetter: "D",
+      mountPoint: "D:\\",
+      label: "Games",
+      displayName: "Games (D:)",
+    };
+    const oldScanD: ScanSummary = {
+      ...SAMPLE_SCAN_SUMMARY_C,
+      scanId: "scan-d-existing-old",
+      volumeId: driveD.volumeId,
+      mountPointAtScan: "D:\\",
+      outcome: "completed",
+    };
+
+    const boundScanIds: string[] = [];
+    let bindAttempts = 0;
+    const baseSession: UninstallTrackingSession = {
+      sessionId: "uninstall-race-1",
+      appId: "game:xbox:activision.callofduty",
+      displayName: "Call of Duty",
+      launcher: "steam",
+      launcherDisplayName: "Steam",
+      actionLabel: "Uninstall through Steam",
+      routeKind: "steam_uninstall",
+      handoffInstructions: 'Open Steam and uninstall "Call of Duty".',
+      installLocation: "D:\\SteamLibrary\\steamapps\\common\\Call of Duty",
+      status: "awaiting_return",
+      handoffLaunched: true,
+      handoffError: null,
+      baseline: {
+        volumeId: driveD.volumeId,
+        isStableVolumeId: true,
+        mountPointAtStart: "D:\\",
+        driveLabel: "Games (D:)",
+        capturedAt: "2026-12-16T10:00:00.000Z",
+        freeBytesBefore: 40 * GIB,
+        totalBytesBefore: 1000 * GIB,
+        baselineUnavailableReason: null,
+        appEstimatedOnDiskBytes: 18 * GIB,
+      },
+      measurement: null,
+      issueKind: null,
+      issueMessage: null,
+      retryable: true,
+      updatedAt: "2026-12-16T10:00:00.000Z",
+    };
+
+    setInstalledAppsServiceForTests({
+      listInstalledApps: async () => ({
+        supported: true,
+        unsupportedReason: null,
+        generatedAt: "2026-12-16T10:00:00Z",
+        entries: [],
+        protectedOrFilteredCount: 0,
+        warnings: [],
+      }),
+      getActiveUninstallSession: async () => null,
+      startUninstallHandoff: async () => baseSession,
+      retryUninstallHandoff: async () => baseSession,
+      bindUninstallRescan: async (_sessionId, scanId) => {
+        boundScanIds.push(scanId);
+        bindAttempts += 1;
+        if (bindAttempts === 1) {
+          throw new Error("Could not bind rescan on first try.");
+        }
+        return { ...baseSession, status: "rescanning" };
+      },
+      completeUninstallMeasurement: async (req) => ({
+        ...baseSession,
+        status: "measured",
+        measurement: {
+          measuredAt: "2026-12-16T10:05:00.000Z",
+          rescanScanId: req.rescanScanId ?? null,
+          rescanWasPartial: false,
+          rescanCoverageNote: null,
+          volumeId: driveD.volumeId,
+          mountPointAtFinish: "D:\\",
+          freeBytesBefore: 40 * GIB,
+          freeBytesAfter: 58 * GIB,
+          freeSpaceDeltaBytes: 18 * GIB,
+          totalBytesAfter: 1000 * GIB,
+          completionVerification: "no_longer_detected",
+          verificationLabel: "Uninstall status unverified",
+          localPresenceNote: '"Call of Duty" is no longer listed locally.',
+          otherActivityNote: "Other disk activity can affect free space.",
+        },
+      }),
+      cancelUninstallSession: async () => ({
+        ...baseSession,
+        status: "cancelled",
+      }),
+    });
+
+    let startCall = 0;
+    let releaseFirstStart!: () => void;
+    const firstStartGate = new Promise<void>((resolve) => {
+      releaseFirstStart = resolve;
+    });
+
+    useDriveStore.setState({
+      volumes: [READY_DRIVE_C, driveD],
+      selectedVolumeId: driveD.volumeId,
+      selectedVolume: driveD,
+      refreshActiveVolume: async () => {},
+    });
+    useScanStore.setState({
+      activeScan: null,
+      finishedScanIds: { [oldScanD.scanId]: true },
+      finishedSummariesById: { [oldScanD.scanId]: oldScanD },
+      usableSummariesByVolume: { [driveD.volumeId]: oldScanD },
+      lastAttemptByVolume: { [driveD.volumeId]: oldScanD },
+      startScan: async (volId: string) => {
+        startCall += 1;
+        if (startCall === 1) {
+          await firstStartGate;
+          useScanStore.setState({
+            activeScan: {
+              scanId: "scan-d-attempt-1",
+              volumeId: volId,
+              mountPoint: "D:\\",
+              status: "running",
+              startedAt: "2026-12-16T10:02:00.000Z",
+              elapsedMs: 100,
+              filesCount: 0,
+              foldersCount: 0,
+              scannedLogicalBytes: 0,
+              scannedAllocatedBytes: 0,
+              skippedTotalCount: 0,
+              currentPathSample: "D:\\",
+              finishedSummary: null,
+            },
+          });
+          return "scan-d-attempt-1";
+        }
+        const retryFinished: ScanSummary = {
+          ...oldScanD,
+          scanId: "scan-d-attempt-2",
+          finishedAt: "2026-12-16T10:04:00.000Z",
+        };
+        useScanStore.setState((prev) => ({
+          activeScan: null,
+          finishedScanIds: {
+            ...prev.finishedScanIds,
+            [retryFinished.scanId]: true,
+          },
+          finishedSummariesById: {
+            ...prev.finishedSummariesById,
+            [retryFinished.scanId]: retryFinished,
+          },
+          lastAttemptByVolume: {
+            ...prev.lastAttemptByVolume,
+            [volId]: retryFinished,
+          },
+          usableSummariesByVolume: {
+            ...prev.usableSummariesByVolume,
+            [volId]: retryFinished,
+          },
+        }));
+        return retryFinished.scanId;
+      },
+    });
+    useInstalledAppsStore.setState({ activeSession: baseSession });
+
+    render(<App />);
+    const banner = await screen.findByTestId("uninstall-tracking-banner");
+
+    // Click Done while an older finished scan (`scan-d-existing-old`) exists in scanStore.
+    await user.click(
+      within(banner).getByRole("button", {
+        name: /Done .* Rescan and check space/i,
+      }),
+    );
+
+    // While startScan is awaiting IPC, App's effect MUST NOT bind `scan-d-existing-old`!
+    expect(boundScanIds).toEqual([]);
+    expect(within(banner).getByText(/Rescanning Games \(D:\)/i)).toBeInTheDocument();
+
+    // Release first start -> bind fails -> banner exits spinner, shows Retry rescan, keeps 40.00 GB Free before!
+    releaseFirstStart();
+    const retryBtn = await within(banner).findByRole("button", {
+      name: /Retry rescan/i,
+    });
+    expect(boundScanIds).toEqual(["scan-d-attempt-1"]);
+    expect(within(banner).getByText(/40\.00 GB/)).toBeInTheDocument();
+    expect(
+      within(banner).getByText(/Could not bind rescan on first try/i),
+    ).toBeInTheDocument();
+
+    // Clear activeScan from failed first attempt, then click Retry rescan -> measures once with preserved baseline!
+    act(() => {
+      useScanStore.setState({ activeScan: null });
+    });
+    await user.click(retryBtn);
+
+    expect(
+      await screen.findByTestId("uninstall-measured-panel"),
+    ).toBeInTheDocument();
+    expect(boundScanIds).toEqual(["scan-d-attempt-1", "scan-d-attempt-2"]);
+    expect(screen.getByTestId("uninstall-free-before")).toHaveTextContent(
+      "40.00 GB",
+    );
+    expect(screen.getByTestId("uninstall-free-after")).toHaveTextContent(
+      "58.00 GB",
+    );
+    expect(screen.getByTestId("uninstall-free-delta")).toHaveTextContent(
+      "+18.00 GB (18.00 GB more free)",
+    );
+  });
+
+  it("supports Storage Explorer Recycle Bin default for personal files & standalone app folders, Recycle Bin unavailable fallback, fresh post-removal rescan, and direct app uninstall auto-rescan", async () => {
+    const user = userEvent.setup();
+    const GIB = 1024 ** 3;
+    const driveD: VolumeInfo = {
+      ...READY_DRIVE_C,
+      volumeId: "vol-d-direct-mgmt",
+      driveLetter: "D",
+      mountPoint: "D:\\",
+      label: "Data",
+      displayName: "Data (D:)",
+      capacity: {
+        totalBytes: 500 * GIB,
+        usedBytes: 400 * GIB,
+        freeBytes: 100 * GIB,
+        availableFreeBytes: 100 * GIB,
+        percentUsed: 80,
+        hasQuotaRestriction: false,
+      },
+      callerAvailableFreeBytes: 100 * GIB,
+    };
+
+    const oldScan: ScanSummary = {
+      ...SAMPLE_SCAN_SUMMARY_C,
+      scanId: "scan-d-before-direct",
+      volumeId: driveD.volumeId,
+      mountPointAtScan: "D:\\",
+      outcome: "completed",
+    };
+
+    const personalFilePath = "D:\\Users\\Alice\\Downloads\\clip.mp4";
+    const portableDirPath = "D:\\PortableTools\\FastViewer";
+    const protectedDirPath = "D:\\Windows";
+
+    const liveSafety: Record<string, FileSafetyInspectionItem> = {
+      [personalFilePath.toLowerCase()]: {
+        requestedPath: personalFilePath,
+        normalizedPathKey: personalFilePath.toLowerCase(),
+        canonicalPath: personalFilePath,
+        entryKind: "file",
+        safetyClass: "ordinary_eligible_user_file",
+        reasonCode: "approved_user_location",
+        canRecycle: true,
+        canManualDelete: true,
+        canAutoCleanup: false,
+        canQuarantine: true,
+        badgeLabel: "User file",
+        detailHeadline: "Eligible for removal after confirmation.",
+        detailReason: "Verified regular user file.",
+        uninstallGuidance: null,
+        installedGame: null,
+        launcherLabel: null,
+        allocatedBytes: 2 * GIB,
+        logicalBytes: 2 * GIB,
+        hardlinkCount: 1,
+        isInUse: false,
+        isReadonly: false,
+      },
+      [portableDirPath.toLowerCase()]: {
+        requestedPath: portableDirPath,
+        normalizedPathKey: portableDirPath.toLowerCase(),
+        canonicalPath: portableDirPath,
+        entryKind: "directory",
+        safetyClass: "ordinary_eligible_user_file",
+        reasonCode: "standalone_portable_app",
+        canRecycle: true,
+        canManualDelete: true,
+        canAutoCleanup: false,
+        canQuarantine: false,
+        badgeLabel: "Standalone app folder",
+        detailHeadline: "Eligible standalone app folder.",
+        detailReason: "Verified standalone portable app folder.",
+        uninstallGuidance: null,
+        installedGame: null,
+        launcherLabel: null,
+        allocatedBytes: 1 * GIB,
+        logicalBytes: 1 * GIB,
+        hardlinkCount: 1,
+        isInUse: false,
+        isReadonly: false,
+      },
+      [protectedDirPath.toLowerCase()]: {
+        requestedPath: protectedDirPath,
+        normalizedPathKey: protectedDirPath.toLowerCase(),
+        canonicalPath: protectedDirPath,
+        entryKind: "directory",
+        safetyClass: "protected",
+        reasonCode: "windows_os_or_boot",
+        canRecycle: false,
+        canManualDelete: false,
+        canAutoCleanup: false,
+        canQuarantine: false,
+        badgeLabel: "Protected • Windows needs this",
+        detailHeadline: "Protected Windows folder.",
+        detailReason: "Windows OS directories cannot be removed.",
+        uninstallGuidance: null,
+        installedGame: null,
+        launcherLabel: null,
+        allocatedBytes: 30 * GIB,
+        logicalBytes: 30 * GIB,
+        hardlinkCount: 1,
+        isInUse: false,
+        isReadonly: false,
+      },
+    };
+
+    const openedModes: string[] = [];
+    let executeStage = 0;
+    const scanStartCalls: string[] = [];
+
+    useDriveStore.setState({
+      volumes: [READY_DRIVE_C, driveD],
+      selectedVolumeId: driveD.volumeId,
+      selectedVolume: driveD,
+      refreshActiveVolume: async () => {
+        if (executeStage >= 2) {
+          const updatedD: VolumeInfo = {
+            ...driveD,
+            capacity: {
+              ...driveD.capacity!,
+              freeBytes: 103 * GIB,
+              availableFreeBytes: 103 * GIB,
+              usedBytes: 397 * GIB,
+            },
+          };
+          useDriveStore.setState({
+            volumes: [READY_DRIVE_C, updatedD],
+            selectedVolume: updatedD,
+          });
+        }
+      },
+    });
+
+    useScanStore.setState({
+      activeScan: null,
+      finishedScanIds: { [oldScan.scanId]: true },
+      finishedSummariesById: { [oldScan.scanId]: oldScan },
+      usableSummariesByVolume: { [driveD.volumeId]: oldScan },
+      lastAttemptByVolume: { [driveD.volumeId]: oldScan },
+      startScan: async (volId: string) => {
+        scanStartCalls.push(volId);
+        const fresh: ScanSummary = {
+          ...oldScan,
+          scanId: `scan-d-fresh-${scanStartCalls.length}`,
+          volumeId: volId,
+          finishedAt: "2026-12-16T22:10:00.000Z",
+        };
+        useScanStore.setState((prev) => ({
+          activeScan: null,
+          finishedScanIds: { ...prev.finishedScanIds, [fresh.scanId]: true },
+          finishedSummariesById: {
+            ...prev.finishedSummariesById,
+            [fresh.scanId]: fresh,
+          },
+          lastAttemptByVolume: { ...prev.lastAttemptByVolume, [volId]: fresh },
+          usableSummariesByVolume: {
+            ...prev.usableSummariesByVolume,
+            [volId]: fresh,
+          },
+        }));
+        return fresh.scanId;
+      },
+    });
+
+    useExplorerStore.setState({
+      viewsByVolume: {
+        [driveD.volumeId]: {
+          scanId: oldScan.scanId,
+          currentDirId: 1,
+          pendingRootEntryName: null,
+          categoryFilter: null,
+          sortField: "estimated_bytes",
+          sortDirection: "desc",
+          windowOffset: 0,
+          highlightedKey: null,
+          revealRequest: null,
+          mapNotice: null,
+          listing: {
+            scanId: oldScan.scanId,
+            volumeId: driveD.volumeId,
+            currentDirId: 1,
+            parentDirId: 0,
+            currentPath: "D:\\",
+            breadcrumbs: [{ dirId: 0, name: "D:\\" }],
+            dirTotalAllocatedBytes: 33 * GIB,
+            dirTotalLogicalBytes: 33 * GIB,
+            dirTotalFilesCount: 2,
+            dirTotalFoldersCount: 2,
+            dirTotalSkippedCount: 0,
+            filteredAllocatedBytes: 33 * GIB,
+            filteredLogicalBytes: 33 * GIB,
+            filteredFilesCount: 2,
+            categoryBreakdown: [],
+            treemapTiles: [],
+            offset: 0,
+            limit: 200,
+            totalMeasuredItems: 3,
+            totalSkippedItems: 0,
+            revealedIndex: null,
+            items: [
+              {
+                key: "dir:windows",
+                name: "Windows",
+                kind: "directory",
+                dirId: 10,
+                allocatedBytes: 30 * GIB,
+                logicalBytes: 30 * GIB,
+                filesCount: 500,
+                foldersCount: 40,
+                skippedCount: 0,
+                category: null,
+                extension: null,
+                skipReason: null,
+              },
+              {
+                key: "dir:fastviewer",
+                name: "PortableTools\\FastViewer",
+                kind: "directory",
+                dirId: 11,
+                allocatedBytes: 1 * GIB,
+                logicalBytes: 1 * GIB,
+                filesCount: 4,
+                foldersCount: 1,
+                skippedCount: 0,
+                category: null,
+                extension: null,
+                skipReason: null,
+              },
+              {
+                key: "file:clip",
+                name: "Users\\Alice\\Downloads\\clip.mp4",
+                kind: "file",
+                dirId: null,
+                allocatedBytes: 2 * GIB,
+                logicalBytes: 2 * GIB,
+                filesCount: 1,
+                foldersCount: 0,
+                skippedCount: 0,
+                category: "videos",
+                extension: "mp4",
+                skipReason: null,
+              },
+            ],
+          },
+          items: [
+            {
+              key: "dir:windows",
+              name: "Windows",
+              kind: "directory",
+              dirId: 10,
+              allocatedBytes: 30 * GIB,
+              logicalBytes: 30 * GIB,
+              filesCount: 500,
+              foldersCount: 40,
+              skippedCount: 0,
+              category: null,
+              extension: null,
+              skipReason: null,
+            },
+            {
+              key: "dir:fastviewer",
+              name: "PortableTools\\FastViewer",
+              kind: "directory",
+              dirId: 11,
+              allocatedBytes: 1 * GIB,
+              logicalBytes: 1 * GIB,
+              filesCount: 4,
+              foldersCount: 1,
+              skippedCount: 0,
+              category: null,
+              extension: null,
+              skipReason: null,
+            },
+            {
+              key: "file:clip",
+              name: "Users\\Alice\\Downloads\\clip.mp4",
+              kind: "file",
+              dirId: null,
+              allocatedBytes: 2 * GIB,
+              logicalBytes: 2 * GIB,
+              filesCount: 1,
+              foldersCount: 0,
+              skippedCount: 0,
+              category: "videos",
+              extension: "mp4",
+              skipReason: null,
+            },
+          ],
+          isLoading: false,
+          isLoadingMore: false,
+          isLoadingEarlier: false,
+          error: null,
+        },
+      },
+      syncVolumeScan: async () => {},
+    });
+
+    useManualDeleteStore.setState({
+      safetyByVolume: { [driveD.volumeId]: liveSafety },
+      safetyScanIdByVolume: { [driveD.volumeId]: oldScan.scanId },
+      inspectVisibleFilesSafety: async () => {},
+      openConfirmationForPaths: async (volId, paths, mode = "recycle_bin") => {
+        openedModes.push(mode);
+        const targets = paths.map((p, idx) => ({
+          targetId: `mt-${idx + 1}`,
+          name: p.split("\\").pop() ?? p,
+          path: p,
+          entryKind: (p.endsWith("FastViewer") ? "directory" : "file") as
+            | "directory"
+            | "file",
+          itemCount: p.endsWith("FastViewer") ? 5 : 1,
+          logicalBytes: p.endsWith("FastViewer") ? 1 * GIB : 2 * GIB,
+          allocatedBytes: p.endsWith("FastViewer") ? 1 * GIB : 2 * GIB,
+          canRemove: true,
+          safetyClass: "ordinary_eligible_user_file" as const,
+          reasonCode: (p.endsWith("FastViewer")
+            ? "standalone_portable_app"
+            : "approved_user_location") as
+            | "standalone_portable_app"
+            | "approved_user_location",
+          badgeLabel: p.endsWith("FastViewer")
+            ? "Standalone app folder"
+            : "User file",
+          isCurrentlyInUse: false,
+          hasMultipleHardlinks: false,
+          blockReason: null,
+          blockMessage: null,
+          installedGame: null,
+        }));
+        useManualDeleteStore.setState({
+          confirmModalOpen: true,
+          activeInspection: {
+            sessionId: `sess-${mode}`,
+            volumeId: volId,
+            driveDisplayName: "Data (D:)",
+            mountPoint: "D:\\",
+            removalMode: mode,
+            targets,
+            eligibleTargets: targets,
+            excludedTargets: [],
+            removableCount: targets.length,
+            blockedCount: 0,
+            totalEstimatedBytes: targets.reduce((s, t) => s + t.allocatedBytes, 0),
+            hasInstalledGameFiles: false,
+            affectedGames: [],
+          },
+        });
+      },
+      executeConfirmedDelete: async (options) => {
+        executeStage += 1;
+        if (executeStage === 1) {
+          // Stage 1: Recycle Bin unavailable -> leaves items untouched & offers separate permanent delete review!
+          const rep = {
+            deletionId: "del-recycle-unavail",
+            volumeId: driveD.volumeId,
+            driveDisplayName: "Data (D:)",
+            mountPoint: "D:\\",
+            removalMode: "recycle_bin" as const,
+            isStableVolumeId: true,
+            recycleBinUnavailablePaths: [personalFilePath, portableDirPath],
+            startedAt: "2026-12-16T22:02:00.000Z",
+            finishedAt: "2026-12-16T22:02:01.000Z",
+            status: "partial" as const,
+            requestedFilesCount: 2,
+            deletedFilesCount: 0,
+            skippedFilesCount: 2,
+            deletedLogicalBytes: 0,
+            deletedAllocatedBytes: 0,
+            volumeFreeBytesBefore: 100 * GIB,
+            volumeFreeBytesAfter: 100 * GIB,
+            volumeFreeDeltaBytes: 0,
+            freeSpaceExplanation:
+              "Recycle Bin is unavailable on this drive. Left 2 item(s) untouched.",
+            itemOutcomes: [
+              {
+                candidateId: "mt-1",
+                name: "clip.mp4",
+                path: personalFilePath,
+                entryKind: "file" as const,
+                deleted: false,
+                logicalBytes: 0,
+                allocatedBytes: 0,
+                skipReason: "recycle_bin_unavailable" as const,
+                message: "Recycle Bin is disabled on this drive.",
+              },
+            ],
+          };
+          useManualDeleteStore.setState({
+            confirmModalOpen: false,
+            activeInspection: null,
+            lastReport: rep,
+          });
+          if (options?.onAfterDelete) {
+            await options.onAfterDelete(rep, []);
+          }
+          return rep;
+        }
+        // Stage 2: Explicit Permanent Delete succeeds -> triggers fresh rescan & +3.00 GB measured delta!
+        const rep = {
+          deletionId: "del-perm-ok",
+          volumeId: driveD.volumeId,
+          driveDisplayName: "Data (D:)",
+          mountPoint: "D:\\",
+          removalMode: "permanent_delete" as const,
+          isStableVolumeId: true,
+          recycleBinUnavailablePaths: [],
+          startedAt: "2026-12-16T22:03:00.000Z",
+          finishedAt: "2026-12-16T22:03:01.000Z",
+          status: "completed" as const,
+          requestedFilesCount: 2,
+          deletedFilesCount: 2,
+          skippedFilesCount: 0,
+          deletedLogicalBytes: 3 * GIB,
+          deletedAllocatedBytes: 3 * GIB,
+          volumeFreeBytesBefore: 100 * GIB,
+          volumeFreeBytesAfter: 103 * GIB,
+          volumeFreeDeltaBytes: 3 * GIB,
+          freeSpaceExplanation: "Permanently deleted 2 verified item(s).",
+          itemOutcomes: [
+            {
+              candidateId: "mt-1",
+              name: "clip.mp4",
+              path: personalFilePath,
+              entryKind: "file" as const,
+              deleted: true,
+              logicalBytes: 2 * GIB,
+              allocatedBytes: 2 * GIB,
+              skipReason: null,
+              message: "Deleted.",
+            },
+            {
+              candidateId: "mt-2",
+              name: "FastViewer",
+              path: portableDirPath,
+              entryKind: "directory" as const,
+              deleted: true,
+              logicalBytes: 1 * GIB,
+              allocatedBytes: 1 * GIB,
+              skipReason: null,
+              message: "Deleted folder.",
+            },
+          ],
+        };
+        useManualDeleteStore.setState({
+          confirmModalOpen: false,
+          activeInspection: null,
+          lastReport: rep,
+          selectedByVolume: { [driveD.volumeId]: {} },
+        });
+        if (options?.onAfterDelete) {
+          await options.onAfterDelete(rep, [
+            personalFilePath.toLowerCase(),
+            portableDirPath.toLowerCase(),
+          ]);
+        }
+        return rep;
+      },
+    });
+
+    useNavigationStore.setState({ activePage: "explorer" });
+    render(<App />);
+
+    // Protected Windows folder MUST NOT have a checkbox!
+    expect(
+      screen.queryByRole("checkbox", { name: /Select folder Windows/i }),
+    ).not.toBeInTheDocument();
+
+    // Select both the verified standalone portable app folder AND the personal file
+    const folderCb = await screen.findByRole("checkbox", {
+      name: /Select folder PortableTools\\FastViewer/i,
+    });
+    const fileCb = await screen.findByRole("checkbox", {
+      name: /Select Users\\Alice\\Downloads\\clip\.mp4/i,
+    });
+    await user.click(folderCb);
+    await user.click(fileCb);
+
+    // Move to Recycle Bin is the default primary action; Cancel leaves untouched!
+    const recycleBtns = screen.getAllByRole("button", {
+      name: /Move to Recycle Bin…/i,
+    });
+    await user.click(recycleBtns[0]!);
+    expect(openedModes).toEqual(["recycle_bin"]);
+
+    const recycleDialog = await screen.findByRole("dialog", {
+      name: /Move 2 items to Recycle Bin\?/i,
+    });
+    expect(
+      within(recycleDialog).getByRole("button", { name: /^Cancel$/i }),
+    ).toHaveFocus();
+    await user.click(
+      within(recycleDialog).getByRole("button", { name: /^Cancel$/i }),
+    );
+    expect(executeStage).toBe(0);
+
+    // Confirm Recycle Bin -> unavailable banner leaves untouched & offers separate Permanent Delete review!
+    await user.click(recycleBtns[0]!);
+    const recycleDialog2 = await screen.findByRole("dialog", {
+      name: /Move 2 items to Recycle Bin\?/i,
+    });
+    await user.click(
+      within(recycleDialog2).getByRole("button", {
+        name: /Move to Recycle Bin \(2\)/i,
+      }),
+    );
+    expect(executeStage).toBe(1);
+    expect(scanStartCalls).toEqual([]);
+
+    const fallbackBanner = await screen.findByTestId(
+      "recycle-bin-unavailable-fallback-banner",
+    );
+    await user.click(
+      within(fallbackBanner).getByRole("button", {
+        name: /Review for permanent deletion…/i,
+      }),
+    );
+    expect(openedModes).toEqual([
+      "recycle_bin",
+      "recycle_bin",
+      "permanent_delete",
+    ]);
+
+    const permDialog = await screen.findByRole("dialog", {
+      name: /Permanently delete 2 items\?/i,
+    });
+    await user.click(
+      within(permDialog).getByRole("button", {
+        name: /Delete permanently \(2\)/i,
+      }),
+    );
+
+    // Fresh rescan runs once and updates Free before / Free after / Free space change!
+    expect(scanStartCalls).toEqual([driveD.volumeId]);
+    expect(await screen.findByTestId("manual-removal-free-before")).toHaveTextContent(
+      "100.00 GB",
+    );
+    expect(await screen.findByTestId("manual-removal-free-after")).toHaveTextContent(
+      "103.00 GB",
+    );
+    expect(await screen.findByTestId("manual-removal-free-delta")).toHaveTextContent(
+      "+3.00 GB",
+    );
   });
 });

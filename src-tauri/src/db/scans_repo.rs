@@ -148,6 +148,118 @@ pub fn set_scan_snapshot_skipped_reason(
     Ok(())
 }
 
+fn row_to_scan_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScanSummary> {
+    let outcome_str: String = row.get(6)?;
+    let outcome = ScanOutcome::from_db_str(&outcome_str).unwrap_or(ScanOutcome::Partial);
+    let top_json: String = row.get(20)?;
+    let skipped_json: String = row.get(21)?;
+    let has_nested_tree_int: i64 = row.get(22)?;
+    let snapshot_skipped_reason: Option<String> = row.get(23)?;
+
+    let top_entries: Vec<RootEntrySummary> = serde_json::from_str(&top_json).unwrap_or_default();
+    let skipped_samples: Vec<SkippedEntrySample> =
+        serde_json::from_str(&skipped_json).unwrap_or_default();
+
+    let scanned_allocated_bytes = from_sql_u64(row.get(11)?);
+    let vol_total_opt: Option<i64> = row.get(12)?;
+    let vol_used_opt: Option<i64> = row.get(13)?;
+    let vol_free_opt: Option<i64> = row.get(14)?;
+    let caller_avail_opt: Option<i64> = row.get(15)?;
+    let volume_total_bytes_at_scan = vol_total_opt.map(from_sql_u64);
+    let volume_used_bytes_at_scan = vol_used_opt.map(from_sql_u64);
+    let volume_free_bytes_at_scan = vol_free_opt.map(from_sql_u64).or_else(|| {
+        match (volume_total_bytes_at_scan, volume_used_bytes_at_scan) {
+            (Some(t), Some(u)) if t >= u => Some(t - u),
+            _ => None,
+        }
+    });
+    let caller_available_free_bytes_at_scan = caller_avail_opt
+        .map(from_sql_u64)
+        .or(volume_free_bytes_at_scan);
+    let windows_comparison =
+        compare_estimate_with_windows_used(scanned_allocated_bytes, volume_used_bytes_at_scan);
+
+    Ok(ScanSummary {
+        scan_id: row.get(0)?,
+        volume_id: row.get(1)?,
+        mount_point_at_scan: row.get(2)?,
+        started_at: row.get(3)?,
+        finished_at: row.get(4)?,
+        duration_ms: from_sql_u64(row.get(5)?),
+        outcome,
+        failure_reason: row.get(7)?,
+        has_nested_tree: has_nested_tree_int != 0,
+        snapshot_skipped_reason,
+        files_count: from_sql_u64(row.get(8)?),
+        folders_count: from_sql_u64(row.get(9)?),
+        scanned_logical_bytes: from_sql_u64(row.get(10)?),
+        scanned_allocated_bytes,
+        volume_total_bytes_at_scan,
+        volume_used_bytes_at_scan,
+        volume_free_bytes_at_scan,
+        caller_available_free_bytes_at_scan,
+        windows_comparison,
+        skipped_access_denied_count: from_sql_u64(row.get(16)?),
+        skipped_reparse_count: from_sql_u64(row.get(17)?),
+        skipped_io_error_count: from_sql_u64(row.get(18)?),
+        vanished_during_scan_count: from_sql_u64(row.get(19)?),
+        top_entries,
+        skipped_samples,
+    })
+}
+
+/// Returns the persisted scan summary for an exact `scan_id` (any outcome: completed, partial,
+/// cancelled, or failed) so backend flows can verify scan identity, volume, timing, and outcome.
+pub fn get_scan_summary_by_id(conn: &Connection, scan_id: &str) -> AppResult<Option<ScanSummary>> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT
+                scan_id,
+                volume_id,
+                mount_point_at_scan,
+                started_at,
+                finished_at,
+                duration_ms,
+                outcome,
+                failure_reason,
+                files_count,
+                folders_count,
+                scanned_logical_bytes,
+                scanned_allocated_bytes,
+                volume_total_bytes_at_scan,
+                volume_used_bytes_at_scan,
+                volume_free_bytes_at_scan,
+                caller_available_free_bytes_at_scan,
+                skipped_access_denied_count,
+                skipped_reparse_count,
+                skipped_io_error_count,
+                vanished_during_scan_count,
+                top_entries_json,
+                skipped_samples_json,
+                EXISTS (
+                    SELECT 1
+                    FROM scan_tree_blobs stb
+                    WHERE stb.volume_id = scan_summaries.volume_id
+                      AND stb.scan_id = scan_summaries.scan_id
+                      AND stb.format_version = ?2
+                ) AS has_nested_tree,
+                snapshot_skipped_reason
+            FROM scan_summaries
+            WHERE scan_id = ?1
+            LIMIT 1
+            "#,
+        )
+        .map_err(|e| AppError::database("Failed preparing scan summary lookup query.", e))?;
+
+    stmt.query_row(
+        params![scan_id, TREE_BINARY_FORMAT_VERSION],
+        row_to_scan_summary,
+    )
+    .optional()
+    .map_err(|e| AppError::database("Failed reading scan summary by ID.", e))
+}
+
 /// Returns the most recent completed or partial scan summary for `volume_id`.
 /// Cancelled or failed runs do not overwrite a previously completed/partial summary.
 pub fn get_latest_usable_scan_summary(
@@ -197,66 +309,10 @@ pub fn get_latest_usable_scan_summary(
         )
         .map_err(|e| AppError::database("Failed preparing latest scan summary query.", e))?;
 
-    stmt.query_row(params![volume_id, TREE_BINARY_FORMAT_VERSION], |row| {
-        let outcome_str: String = row.get(6)?;
-        let outcome = ScanOutcome::from_db_str(&outcome_str).unwrap_or(ScanOutcome::Partial);
-        let top_json: String = row.get(20)?;
-        let skipped_json: String = row.get(21)?;
-        let has_nested_tree_int: i64 = row.get(22)?;
-        let snapshot_skipped_reason: Option<String> = row.get(23)?;
-
-        let top_entries: Vec<RootEntrySummary> =
-            serde_json::from_str(&top_json).unwrap_or_default();
-        let skipped_samples: Vec<SkippedEntrySample> =
-            serde_json::from_str(&skipped_json).unwrap_or_default();
-
-        let scanned_allocated_bytes = from_sql_u64(row.get(11)?);
-        let vol_total_opt: Option<i64> = row.get(12)?;
-        let vol_used_opt: Option<i64> = row.get(13)?;
-        let vol_free_opt: Option<i64> = row.get(14)?;
-        let caller_avail_opt: Option<i64> = row.get(15)?;
-        let volume_total_bytes_at_scan = vol_total_opt.map(from_sql_u64);
-        let volume_used_bytes_at_scan = vol_used_opt.map(from_sql_u64);
-        let volume_free_bytes_at_scan = vol_free_opt.map(from_sql_u64).or_else(|| {
-            match (volume_total_bytes_at_scan, volume_used_bytes_at_scan) {
-                (Some(t), Some(u)) if t >= u => Some(t - u),
-                _ => None,
-            }
-        });
-        let caller_available_free_bytes_at_scan = caller_avail_opt
-            .map(from_sql_u64)
-            .or(volume_free_bytes_at_scan);
-        let windows_comparison =
-            compare_estimate_with_windows_used(scanned_allocated_bytes, volume_used_bytes_at_scan);
-
-        Ok(ScanSummary {
-            scan_id: row.get(0)?,
-            volume_id: row.get(1)?,
-            mount_point_at_scan: row.get(2)?,
-            started_at: row.get(3)?,
-            finished_at: row.get(4)?,
-            duration_ms: from_sql_u64(row.get(5)?),
-            outcome,
-            failure_reason: row.get(7)?,
-            has_nested_tree: has_nested_tree_int != 0,
-            snapshot_skipped_reason,
-            files_count: from_sql_u64(row.get(8)?),
-            folders_count: from_sql_u64(row.get(9)?),
-            scanned_logical_bytes: from_sql_u64(row.get(10)?),
-            scanned_allocated_bytes,
-            volume_total_bytes_at_scan,
-            volume_used_bytes_at_scan,
-            volume_free_bytes_at_scan,
-            caller_available_free_bytes_at_scan,
-            windows_comparison,
-            skipped_access_denied_count: from_sql_u64(row.get(16)?),
-            skipped_reparse_count: from_sql_u64(row.get(17)?),
-            skipped_io_error_count: from_sql_u64(row.get(18)?),
-            vanished_during_scan_count: from_sql_u64(row.get(19)?),
-            top_entries,
-            skipped_samples,
-        })
-    })
+    stmt.query_row(
+        params![volume_id, TREE_BINARY_FORMAT_VERSION],
+        row_to_scan_summary,
+    )
     .optional()
     .map_err(|e| AppError::database("Failed reading latest scan summary.", e))
 }

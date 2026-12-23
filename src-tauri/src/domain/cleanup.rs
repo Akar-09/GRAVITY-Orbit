@@ -14,11 +14,20 @@ use crate::domain::settings::UnitSystem;
 pub const DEFAULT_TEMP_STALE_HOURS: u64 = 24;
 pub const MAX_TERMINAL_QUARANTINE_HISTORY_ROWS: usize = 500;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanupEntryKind {
+    #[default]
     File,
     Directory,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualRemovalMode {
+    #[default]
+    RecycleBin,
+    PermanentDelete,
 }
 
 impl CleanupEntryKind {
@@ -491,6 +500,7 @@ pub enum DeleteItemSkipReason {
     GravityDataProtected,
     ProtectedOrInvalidPath,
     UnverifiedIdentity,
+    RecycleBinUnavailable,
     Cancelled,
     IoError,
 }
@@ -522,6 +532,7 @@ pub enum FileSafetyClass {
 pub enum FileSafetyReasonCode {
     DocumentedTempRule,
     ApprovedUserLocation,
+    StandalonePortableApp,
     WindowsOsOrBoot,
     PagingOrHibernationFile,
     SystemVolumeMetadata,
@@ -535,6 +546,7 @@ pub enum FileSafetyReasonCode {
     LockedOrInUse,
     MultipleHardLinks,
     ReparseOrSymlink,
+    ContainsProtectedItems,
     CloudPlaceholder,
     DirectoryNotAllowed,
     PermissionDenied,
@@ -552,8 +564,12 @@ pub struct FileSafetyInspectionItem {
     pub requested_path: String,
     pub normalized_path_key: String,
     pub canonical_path: Option<String>,
+    #[serde(default)]
+    pub entry_kind: CleanupEntryKind,
     pub safety_class: FileSafetyClass,
     pub reason_code: FileSafetyReasonCode,
+    #[serde(default)]
+    pub can_recycle: bool,
     pub can_manual_delete: bool,
     pub can_auto_cleanup: bool,
     pub can_quarantine: bool,
@@ -591,6 +607,7 @@ pub enum ManualDeleteBlockReason {
     MalformedOrAliasPath,
     DirectoryNotAllowed,
     ReparseOrSymlink,
+    ContainsProtectedItems,
     CloudPlaceholder,
     NotFound,
     OutsideVolume,
@@ -605,6 +622,10 @@ pub struct ManualDeleteTargetInspection {
     pub target_id: String,
     pub name: String,
     pub path: String,
+    #[serde(default)]
+    pub entry_kind: CleanupEntryKind,
+    #[serde(default = "default_item_count")]
+    pub item_count: u64,
     pub logical_bytes: u64,
     pub allocated_bytes: u64,
     pub can_remove: bool,
@@ -619,6 +640,10 @@ pub struct ManualDeleteTargetInspection {
     pub installed_game: Option<String>,
 }
 
+fn default_item_count() -> u64 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualDeleteInspectionSummary {
@@ -626,6 +651,8 @@ pub struct ManualDeleteInspectionSummary {
     pub volume_id: String,
     pub drive_display_name: String,
     pub mount_point: String,
+    #[serde(default)]
+    pub removal_mode: ManualRemovalMode,
     pub targets: Vec<ManualDeleteTargetInspection>,
     pub eligible_targets: Vec<ManualDeleteTargetInspection>,
     pub excluded_targets: Vec<ManualDeleteTargetInspection>,
@@ -642,6 +669,8 @@ pub struct DeletedFileOutcome {
     pub candidate_id: String,
     pub name: String,
     pub path: String,
+    #[serde(default)]
+    pub entry_kind: CleanupEntryKind,
     pub deleted: bool,
     pub logical_bytes: u64,
     pub allocated_bytes: u64,
@@ -656,6 +685,12 @@ pub struct PermanentDeleteReport {
     pub volume_id: String,
     pub drive_display_name: String,
     pub mount_point: String,
+    #[serde(default)]
+    pub removal_mode: ManualRemovalMode,
+    #[serde(default)]
+    pub is_stable_volume_id: bool,
+    #[serde(default)]
+    pub recycle_bin_unavailable_paths: Vec<String>,
     pub started_at: String,
     pub finished_at: String,
     pub status: CleanupBatchStatus,
@@ -898,7 +933,7 @@ pub fn build_permanent_delete_space_explanation(
     use crate::domain::monitoring::format_bytes_for_unit;
 
     if deleted_files_count == 0 {
-        return "No files were permanently deleted in this batch.".to_string();
+        return "No items were permanently deleted in this batch.".to_string();
     }
 
     let est_str = format_bytes_for_unit(deleted_allocated_bytes, unit_system);
@@ -913,11 +948,44 @@ pub fn build_permanent_delete_space_explanation(
                 "0 B".to_string()
             };
             format!(
-                "Permanently deleted {deleted_files_count} verified regular file(s) with an estimated on-disk size of {est_str}. Windows reported a {delta_label} change in volume free space immediately afterward. GRAVITY shows both figures separately because NTFS MFT-resident small files, compression, metadata allocation, or concurrent background writes on Windows can cause measured free-space changes to differ from individual file cluster estimates."
+                "Permanently deleted {deleted_files_count} verified item(s) with an estimated on-disk size of {est_str}. Windows reported a {delta_label} change in volume free space immediately afterward. GRAVITY shows both figures separately because NTFS MFT-resident small files, compression, metadata allocation, or concurrent background writes on Windows can cause measured free-space changes to differ from individual cluster estimates."
             )
         }
         None => format!(
-            "Permanently deleted {deleted_files_count} verified regular file(s) with an estimated on-disk size of {est_str}. Volume-wide Windows free space could not be measured for before/after comparison."
+            "Permanently deleted {deleted_files_count} verified item(s) with an estimated on-disk size of {est_str}. Volume-wide Windows free space could not be measured for before/after comparison."
+        ),
+    }
+}
+
+pub fn build_recycle_bin_space_explanation(
+    recycled_count: usize,
+    recycled_allocated_bytes: u64,
+    volume_free_delta_bytes: Option<i64>,
+    unit_system: UnitSystem,
+) -> String {
+    use crate::domain::monitoring::format_bytes_for_unit;
+
+    if recycled_count == 0 {
+        return "No items were moved to the Recycle Bin in this batch.".to_string();
+    }
+
+    let est_str = format_bytes_for_unit(recycled_allocated_bytes, unit_system);
+    match volume_free_delta_bytes {
+        Some(delta) => {
+            let abs_str = format_bytes_for_unit(delta.unsigned_abs(), unit_system);
+            let delta_label = if delta > 0 {
+                format!("+{abs_str}")
+            } else if delta < 0 {
+                format!("-{abs_str}")
+            } else {
+                "0 B".to_string()
+            };
+            format!(
+                "Moved {recycled_count} verified item(s) ({est_str} estimated) to the Windows Recycle Bin. Windows reported a {delta_label} free-space change because items in the Recycle Bin stay on the same drive until you empty the Recycle Bin."
+            )
+        }
+        None => format!(
+            "Moved {recycled_count} verified item(s) ({est_str} estimated) to the Windows Recycle Bin. Volume-wide Windows free space could not be measured for comparison."
         ),
     }
 }

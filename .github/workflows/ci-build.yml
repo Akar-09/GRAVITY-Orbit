@@ -9,6 +9,7 @@ on:
     branches:
       - main
       - "feature/**"
+      - "release/**"
       - "ci/**"
   pull_request:
     branches:
@@ -19,10 +20,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  GRAVITY_RELEASE_VERSION: "1.4.0"
 
 jobs:
   windows-x64:
-    name: Windows x64 (NSIS + Portable + Quality Gates)
+    name: Windows x64 (Standard NSIS Upgrade + Portable + Quality Gates)
     runs-on: windows-latest
     steps:
       - name: Checkout source
@@ -62,11 +64,12 @@ jobs:
           npm run lint
           npm run test -- --run
 
-      - name: Run Rust formatting, Clippy, and native Windows test suite
+      - name: Run Rust formatting, Clippy, unit tests, and Windows direct-management integration suite
         run: |
           cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
           cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --manifest-path src-tauri/Cargo.toml --test windows_direct_mgmt_smoke -- --nocapture
 
       - name: Build unsigned Windows x64 NSIS installer and portable archive (path-remapped)
         shell: pwsh
@@ -85,36 +88,44 @@ jobs:
           $exe = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
           if (-not $exe) { throw "NSIS installer not produced" }
 
-          $outName = "GRAVITY_1.3.0_windows_x64-setup-UNSIGNED.exe"
+          $ver = $env:GRAVITY_RELEASE_VERSION
+          $outName = "GRAVITY_${ver}_windows_x64-setup-UNSIGNED.exe"
           $outPath = Join-Path "artifacts/windows-x64" $outName
           Copy-Item -LiteralPath $exe.FullName -Destination $outPath -Force
           $hash = (Get-FileHash -LiteralPath $outPath -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $outName" | Set-Content -LiteralPath "$outPath.sha256" -Encoding ascii
 
-          # Verify packaged binary startup/shutdown entrypoint cleanly in isolated app data
-          $isoDir = Join-Path $env:TEMP "gravity-ci-win-smoke"
-          New-Item -ItemType Directory -Force -Path $isoDir | Out-Null
-          $env:GRAVITY_APP_DATA_DIR = $isoDir
-          $env:GRAVITY_INSTANCE_KEY = "gravity.ci.win.smoke"
-          $proc = Start-Process -FilePath "src-tauri/target/release/gravity.exe" -ArgumentList "--shutdown-existing" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "Packaged gravity.exe exited with code $($proc.ExitCode)" }
-
           # Stage portable archive alongside installer
           $portStage = Join-Path $env:TEMP "gravity-ci-win-portable"
+          if (Test-Path -LiteralPath $portStage) { Remove-Item -LiteralPath $portStage -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $portStage | Out-Null
           Copy-Item -LiteralPath "src-tauri/target/release/gravity.exe" -Destination (Join-Path $portStage "gravity.exe") -Force
           Copy-Item -LiteralPath "README.md" -Destination (Join-Path $portStage "README.md") -Force
           Copy-Item -LiteralPath "docs/FILE_DELETION_SAFETY_REPORT.md" -Destination (Join-Path $portStage "FILE_DELETION_SAFETY_REPORT.md") -Force
-          $portName = "GRAVITY_1.3.0_windows_x64-UNSIGNED.zip"
+          Copy-Item -LiteralPath "docs/DIRECT_DRIVE_MANAGEMENT_REPORT.md" -Destination (Join-Path $portStage "DIRECT_DRIVE_MANAGEMENT_REPORT.md") -Force
+          $portName = "GRAVITY_${ver}_windows_x64-UNSIGNED.zip"
           $portPath = Join-Path (Resolve-Path "artifacts/windows-x64").Path $portName
           Compress-Archive -Path "$portStage\*" -DestinationPath $portPath -Force
           $portHash = (Get-FileHash -LiteralPath $portPath -Algorithm SHA256).Hash.ToLowerInvariant()
           "$portHash  $portName" | Set-Content -LiteralPath "$portPath.sha256" -Encoding ascii
 
+      - name: Verify standard Windows installer clean install, v1.3.0 upgrade, DB preservation, launch/shutdown, uninstall, and reinstall
+        shell: pwsh
+        run: |
+          $ver = $env:GRAVITY_RELEASE_VERSION
+          $installerPath = (Resolve-Path "artifacts/windows-x64/GRAVITY_${ver}_windows_x64-setup-UNSIGNED.exe").Path
+          $releaseExePath = (Resolve-Path "src-tauri/target/release/gravity.exe").Path
+          $baselineUrl = "https://github.com/${{ github.repository }}/releases/download/v1.3.0/GRAVITY_1.3.0_windows_x64-setup-UNSIGNED.exe"
+          & "scripts/ci/verify-windows-standard-installer.ps1" `
+            -NewInstallerPath $installerPath `
+            -ExpectedReleaseExePath $releaseExePath `
+            -BaselineV130Url $baselineUrl `
+            -ExpectedVersion $ver
+
       - name: Upload Windows x64 unsigned candidate artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: gravity-1.3.0-windows-x64-unsigned
+          name: gravity-1.4.0-windows-x64-unsigned
           path: artifacts/windows-x64/*
           if-no-files-found: error
 
@@ -198,14 +209,14 @@ jobs:
           mkdir -p artifacts/linux-deb-x64
           DEB_SRC="$(ls -1 src-tauri/target/release/bundle/deb/*.deb | head -n 1)"
           test -f "$DEB_SRC"
-          DEB_OUT="artifacts/linux-deb-x64/GRAVITY_1.3.0_linux_amd64-UNSIGNED.deb"
+          DEB_OUT="artifacts/linux-deb-x64/GRAVITY_${GRAVITY_RELEASE_VERSION}_linux_amd64-UNSIGNED.deb"
           cp "$DEB_SRC" "$DEB_OUT"
           (cd artifacts/linux-deb-x64 && sha256sum "$(basename "$DEB_OUT")" > "$(basename "$DEB_OUT").sha256")
 
       - name: Install .deb, validate shared libs and desktop entry, launch packaged GUI under Xvfb, test clean quit, uninstall, and reinstall
         run: |
           set -euo pipefail
-          DEB_OUT="artifacts/linux-deb-x64/GRAVITY_1.3.0_linux_amd64-UNSIGNED.deb"
+          DEB_OUT="artifacts/linux-deb-x64/GRAVITY_${GRAVITY_RELEASE_VERSION}_linux_amd64-UNSIGNED.deb"
 
           dpkg-deb --info "$DEB_OUT"
           DEB_PKG="$(dpkg-deb -f "$DEB_OUT" Package)"
@@ -277,7 +288,7 @@ jobs:
               exit 1
             fi
 
-            grep -q "Initializing GRAVITY v1.3.0 backend" "$ISO_DATA"/logs/*.log
+            grep -q "Initializing GRAVITY v${GRAVITY_RELEASE_VERSION} backend" "$ISO_DATA"/logs/*.log
             # Signal clean graceful shutdown via single-instance Unix socket (`--shutdown-existing`)
             GRAVITY_APP_DATA_DIR="$ISO_DATA" GRAVITY_INSTANCE_KEY="$ISO_KEY" /usr/bin/gravity --shutdown-existing
             for _ in $(seq 1 30); do
@@ -296,7 +307,7 @@ jobs:
           }
 
           run_packaged_launch_smoke "install"
-          printf 'preserve-scan-history-v130\n' > "$ISO_DATA/sentinel.txt"
+          printf 'preserve-scan-history-v140\n' > "$ISO_DATA/sentinel.txt"
 
           # Uninstall must remove binary while preserving user history/settings
           sudo apt-get remove -y "$DEB_PKG"
@@ -314,7 +325,7 @@ jobs:
       - name: Upload Linux amd64 .deb unsigned candidate artifact
         uses: actions/upload-artifact@v4
         with:
-          name: gravity-1.3.0-linux-deb-x64-unsigned
+          name: gravity-1.4.0-linux-deb-x64-unsigned
           path: artifacts/linux-deb-x64/*
           if-no-files-found: error
 
@@ -393,14 +404,14 @@ jobs:
           mkdir -p artifacts/linux-rpm-x64
           RPM_SRC="$(ls -1 src-tauri/target/release/bundle/rpm/*.rpm | head -n 1)"
           test -f "$RPM_SRC"
-          RPM_OUT="artifacts/linux-rpm-x64/GRAVITY_1.3.0_linux_x86_64-UNSIGNED.rpm"
+          RPM_OUT="artifacts/linux-rpm-x64/GRAVITY_${GRAVITY_RELEASE_VERSION}_linux_x86_64-UNSIGNED.rpm"
           cp "$RPM_SRC" "$RPM_OUT"
           (cd artifacts/linux-rpm-x64 && sha256sum "$(basename "$RPM_OUT")" > "$(basename "$RPM_OUT").sha256")
 
       - name: Install .rpm on Fedora 44, verify deps & desktop entry, launch packaged GUI as non-root user under Xvfb, test uninstall and reinstall
         run: |
           set -euo pipefail
-          RPM_OUT="artifacts/linux-rpm-x64/GRAVITY_1.3.0_linux_x86_64-UNSIGNED.rpm"
+          RPM_OUT="artifacts/linux-rpm-x64/GRAVITY_${GRAVITY_RELEASE_VERSION}_linux_x86_64-UNSIGNED.rpm"
 
           rpm -qip "$RPM_OUT"
           rpm -qpR "$RPM_OUT"
@@ -478,7 +489,7 @@ jobs:
               exit 1
             fi
 
-            grep -q "Initializing GRAVITY v1.3.0 backend" "$ISO_DATA"/logs/*.log
+            grep -q "Initializing GRAVITY v${GRAVITY_RELEASE_VERSION} backend" "$ISO_DATA"/logs/*.log
             runuser -u gravitytester -- env \
               HOME=/home/gravitytester \
               GRAVITY_APP_DATA_DIR="$ISO_DATA" \
@@ -500,7 +511,7 @@ jobs:
           }
 
           run_rpm_launch_smoke "install"
-          runuser -u gravitytester -- sh -c "printf 'preserve-rpm-history\n' > '$ISO_DATA/sentinel.txt'"
+          runuser -u gravitytester -- sh -c "printf 'preserve-rpm-history-v140\n' > '$ISO_DATA/sentinel.txt'"
 
           dnf remove -y "$RPM_PKG"
           test ! -x /usr/bin/gravity
@@ -515,7 +526,7 @@ jobs:
       - name: Upload Linux Fedora x86_64 .rpm unsigned candidate artifact
         uses: actions/upload-artifact@v4
         with:
-          name: gravity-1.3.0-linux-rpm-x64-unsigned
+          name: gravity-1.4.0-linux-rpm-x64-unsigned
           path: artifacts/linux-rpm-x64/*
           if-no-files-found: error
 
@@ -591,15 +602,15 @@ jobs:
           mkdir -p "artifacts/macos-${{ matrix.arch_label }}"
           DMG_SRC="$(ls -1 src-tauri/target/${{ matrix.rust_target }}/release/bundle/dmg/*.dmg | head -n 1)"
           test -f "$DMG_SRC"
-          DMG_NAME="GRAVITY_1.3.0_macos_${{ matrix.arch_label }}-UNSIGNED.dmg"
+          DMG_NAME="GRAVITY_${GRAVITY_RELEASE_VERSION}_macos_${{ matrix.arch_label }}-UNSIGNED.dmg"
           DMG_OUT="artifacts/macos-${{ matrix.arch_label }}/$DMG_NAME"
           cp "$DMG_SRC" "$DMG_OUT"
           (cd "artifacts/macos-${{ matrix.arch_label }}" && shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256")
 
-      - name: Verify DMG layout, Mach-O arch, signing status, real native app launch, clean quit, remove, and reinstall
+      - name: Verify DMG layout, Mach-O arch, signing & notarization status, real native app launch, clean quit, remove, and reinstall
         run: |
           set -euo pipefail
-          DMG_OUT="artifacts/macos-${{ matrix.arch_label }}/GRAVITY_1.3.0_macos_${{ matrix.arch_label }}-UNSIGNED.dmg"
+          DMG_OUT="artifacts/macos-${{ matrix.arch_label }}/GRAVITY_${GRAVITY_RELEASE_VERSION}_macos_${{ matrix.arch_label }}-UNSIGNED.dmg"
           MOUNT_DIR="$(mktemp -d /tmp/gravity-dmg-mount.XXXXXX)"
           INSTALL_DIR="$(mktemp -d /tmp/gravity-apps-test.XXXXXX)"
           ISO_DATA="$(mktemp -d /tmp/gravity-mac-data.XXXXXX)"
@@ -628,8 +639,10 @@ jobs:
           echo "Verified Mach-O arch: $ACTUAL_LIPO"
           test "$ACTUAL_LIPO" = "${{ matrix.expected_lipo_arch }}"
 
-          echo "=== Signing status (expected unsigned/ad-hoc testing candidate) ==="
+          echo "=== Code signing status (expected unsigned/ad-hoc testing candidate) ==="
           codesign -dv --verbose=2 "$INSTALL_DIR/GRAVITY.app" 2>&1 || true
+          echo "=== Gatekeeper / notarization assessment (spctl) ==="
+          spctl -a -vv --type execute "$INSTALL_DIR/GRAVITY.app" 2>&1 || true
 
           run_macos_launch_smoke() {
             local phase="$1"
@@ -665,7 +678,7 @@ jobs:
               exit 1
             fi
 
-            grep -q "Initializing GRAVITY v1.3.0 backend" "$ISO_DATA"/logs/*.log
+            grep -q "Initializing GRAVITY v${GRAVITY_RELEASE_VERSION} backend" "$ISO_DATA"/logs/*.log
             GRAVITY_APP_DATA_DIR="$ISO_DATA" GRAVITY_INSTANCE_KEY="$ISO_KEY" "$BIN_PATH" --shutdown-existing
             for _ in $(seq 1 30); do
               if ! kill -0 "$app_pid" 2>/dev/null; then
@@ -683,7 +696,7 @@ jobs:
           }
 
           run_macos_launch_smoke "install"
-          printf 'preserve-macos-history\n' > "$ISO_DATA/sentinel.txt"
+          printf 'preserve-macos-history-v140\n' > "$ISO_DATA/sentinel.txt"
 
           # Removing GRAVITY.app preserves user data; reinstalling from DMG launches cleanly
           rm -rf "$INSTALL_DIR/GRAVITY.app"
@@ -699,6 +712,6 @@ jobs:
       - name: Upload macOS ${{ matrix.arch_label }} unsigned DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: gravity-1.3.0-macos-${{ matrix.arch_label }}-unsigned
+          name: gravity-1.4.0-macos-${{ matrix.arch_label }}-unsigned
           path: artifacts/macos-${{ matrix.arch_label }}/*
           if-no-files-found: error

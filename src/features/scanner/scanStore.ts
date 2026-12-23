@@ -11,6 +11,7 @@ import type { ScanProgressEvent, ScanSummary } from "../../types/scan";
 export interface ScanStoreState {
   activeScan: ScanProgressEvent | null;
   finishedScanIds: Record<string, true>;
+  finishedSummariesById: Record<string, ScanSummary>;
   usableSummariesByVolume: Record<string, ScanSummary | null>;
   lastAttemptByVolume: Record<string, ScanSummary | null>;
   loadingSummaryByVolume: Record<string, boolean>;
@@ -22,8 +23,31 @@ export interface ScanStoreState {
   initScanEvents: () => Promise<UnsubscribeFn>;
   applyProgressEvent: (event: ScanProgressEvent) => void;
   loadLatestSummaryForVolume: (volumeId: string) => Promise<void>;
-  startScan: (volumeId: string) => Promise<void>;
+  startScan: (volumeId: string) => Promise<string | null | void>;
   cancelActiveScan: () => Promise<void>;
+}
+
+const MAX_RETAINED_FINISHED_SUMMARIES = 32;
+
+function appendBoundedFinishedSummary(
+  prev: Record<string, ScanSummary>,
+  summary: ScanSummary,
+): Record<string, ScanSummary> {
+  const next: Record<string, ScanSummary> = {
+    ...prev,
+    [summary.scanId]: summary,
+  };
+  const keys = Object.keys(next);
+  if (keys.length > MAX_RETAINED_FINISHED_SUMMARIES) {
+    const overflow = keys.length - MAX_RETAINED_FINISHED_SUMMARIES;
+    for (let i = 0; i < overflow; i += 1) {
+      const oldestKey = keys[i];
+      if (oldestKey !== undefined && oldestKey !== summary.scanId) {
+        delete next[oldestKey];
+      }
+    }
+  }
+  return next;
 }
 
 export function createScanStore(
@@ -32,6 +56,7 @@ export function createScanStore(
   return create<ScanStoreState>((set, get) => ({
     activeScan: null,
     finishedScanIds: {},
+    finishedSummariesById: {},
     usableSummariesByVolume: {},
     lastAttemptByVolume: {},
     loadingSummaryByVolume: {},
@@ -74,6 +99,10 @@ export function createScanStore(
               ...state.finishedScanIds,
               [event.scanId]: true,
             },
+            finishedSummariesById: appendBoundedFinishedSummary(
+              state.finishedSummariesById,
+              finished,
+            ),
             // Bump loadSeqByVolume when a usable live scan completes so any earlier
             // in-flight SQLite read cannot overwrite this fresher live summary.
             loadSeqByVolume: isUsable
@@ -158,7 +187,7 @@ export function createScanStore(
       }
     },
 
-    startScan: async (volumeId: string) => {
+    startScan: async (volumeId: string): Promise<string | null> => {
       set((state) => ({
         isStarting: true,
         errorByVolume: {
@@ -188,6 +217,7 @@ export function createScanStore(
             isCancelling: false,
           };
         });
+        return initialEvent.scanId;
       } catch (err: unknown) {
         set((state) => ({
           isStarting: false,
@@ -196,6 +226,7 @@ export function createScanStore(
             [volumeId]: normalizeIpcError(err, "INTERNAL_ERROR"),
           },
         }));
+        return null;
       }
     },
 

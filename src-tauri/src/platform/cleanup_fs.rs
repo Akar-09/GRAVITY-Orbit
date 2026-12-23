@@ -95,6 +95,22 @@ pub enum VerifiedMoveOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDirectoryTarget {
+    pub volume_id: String,
+    pub mount_root: PathBuf,
+    pub root_creation_time_100ns: u64,
+    pub root_file_id: FileObjectId,
+    pub expected_files_count: u64,
+    pub expected_dirs_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifiedRecycleTarget {
+    RegularFile(VerifiedRegularFileTarget),
+    Directory(VerifiedDirectoryTarget),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanupFsError {
     NotFound,
     AlreadyExists,
@@ -104,6 +120,7 @@ pub enum CleanupFsError {
     MultipleHardLinks(u32),
     IdentityMismatch(String),
     ProtectedOrUnsafe(String),
+    RecycleBinUnavailable(String),
     CrossVolumeNotAllowed,
     Cancelled,
     Io(String),
@@ -125,6 +142,7 @@ impl std::fmt::Display for CleanupFsError {
             ),
             Self::IdentityMismatch(msg) => write!(f, "File changed or failed identity check: {msg}"),
             Self::ProtectedOrUnsafe(msg) => write!(f, "Protected or unsafe target: {msg}"),
+            Self::RecycleBinUnavailable(msg) => write!(f, "Recycle Bin unavailable: {msg}"),
             Self::CrossVolumeNotAllowed => {
                 write!(
                     f,
@@ -214,6 +232,34 @@ pub trait CleanupFsOps: Send + Sync {
         path: &Path,
         expected: &VerifiedRegularFileTarget,
     ) -> Result<(), CleanupFsError>;
+
+    /// Moves a verified regular file or verified directory subtree to the OS Recycle Bin without
+    /// ever silently falling back to permanent deletion. When Recycle Bin is disabled, unsupported
+    /// on the target volume, or cannot fit the item, returns `Err(CleanupFsError::RecycleBinUnavailable)`
+    /// leaving the target untouched.
+    fn recycle_verified_target(
+        &self,
+        _path: &Path,
+        _expected: &VerifiedRecycleTarget,
+    ) -> Result<(), CleanupFsError> {
+        Err(CleanupFsError::RecycleBinUnavailable(
+            "Recycle Bin removal is not supported on this platform.".into(),
+        ))
+    }
+
+    /// Permanently deletes a verified, reparse-free directory subtree bottom-up using verified
+    /// exclusive handles (regular files via handle-bound single-hardlink unlink and directories via
+    /// exclusive non-reparse directory handles). Aborts cleanly if any item changed, became locked,
+    /// or was replaced with a reparse point/junction.
+    fn delete_verified_directory_tree(
+        &self,
+        _path: &Path,
+        _expected: &VerifiedDirectoryTarget,
+    ) -> Result<(), CleanupFsError> {
+        Err(CleanupFsError::ProtectedOrUnsafe(
+            "Permanent directory deletion is not supported on this platform.".into(),
+        ))
+    }
 
     /// Removes `slot_dir/manifest.json` and calls non-recursive `remove_dir` on `slot_dir`
     /// (and its parent batch folder if also empty) ONLY when `payload` and `payload.staging`

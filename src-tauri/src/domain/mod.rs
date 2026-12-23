@@ -4,6 +4,7 @@ pub mod drive;
 pub mod error;
 pub mod explorer;
 pub mod file_category;
+pub mod installed_apps;
 pub mod monitoring;
 pub mod platform;
 pub mod runway;

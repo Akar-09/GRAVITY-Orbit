@@ -593,6 +593,42 @@ impl ScanTreeIndex {
         })
     }
 
+    /// Looks up the exact scanned subtree allocated bytes for a verified directory path relative
+    /// to this scan tree's mount point. Returns `None` if any segment is missing or unreadable.
+    pub fn lookup_dir_allocated_bytes(
+        &self,
+        rel_segments: &[&str],
+        case_insensitive: bool,
+    ) -> Option<u64> {
+        if rel_segments.is_empty() {
+            return None;
+        }
+        let mut cur_id = 0usize;
+        for &seg in rel_segments {
+            let cur = self.dirs.get(cur_id)?;
+            if !cur.is_traversable() {
+                return None;
+            }
+            let next_id = cur.child_dir_ids.iter().copied().find(|&cid| {
+                self.dirs.get(cid as usize).is_some_and(|child| {
+                    child.is_traversable()
+                        && if case_insensitive {
+                            child.name.eq_ignore_ascii_case(seg)
+                        } else {
+                            child.name == seg
+                        }
+                })
+            })?;
+            cur_id = next_id as usize;
+        }
+        let target = self.dirs.get(cur_id)?;
+        if target.is_traversable() {
+            Some(target.subtree_allocated_bytes)
+        } else {
+            None
+        }
+    }
+
     pub fn query_listing(
         &self,
         req: &ExplorerListingRequest,
@@ -608,6 +644,7 @@ impl ScanTreeIndex {
             default_quarantine_root: empty,
             env: &default_env,
             verified_personal_roots: &[],
+            registered_app_install_dirs: &[],
             current_user_profile_override: None,
             system_temp_override: None,
             volume_has_windows_dir: self.tree_has_windows_root_dir(),
@@ -972,6 +1009,7 @@ impl ScanTreeIndex {
             default_quarantine_root: empty,
             env: &default_env,
             verified_personal_roots: &[],
+            registered_app_install_dirs: &[],
             current_user_profile_override: None,
             system_temp_override: None,
             volume_has_windows_dir: self.tree_has_windows_root_dir(),
@@ -1988,6 +2026,7 @@ mod tests {
             default_quarantine_root: Path::new(""),
             env: &win_env,
             verified_personal_roots: &[],
+            registered_app_install_dirs: &[],
             current_user_profile_override: None,
             system_temp_override: None,
             volume_has_windows_dir: false,
@@ -2040,6 +2079,7 @@ mod tests {
             default_quarantine_root: Path::new(""),
             env: &win_env,
             verified_personal_roots: &verified_roots,
+            registered_app_install_dirs: &[],
             current_user_profile_override: None,
             system_temp_override: None,
             volume_has_windows_dir: false,
@@ -2143,6 +2183,7 @@ mod tests {
             default_quarantine_root: &vault,
             env: &env,
             verified_personal_roots: &[],
+            registered_app_install_dirs: &[],
             current_user_profile_override: None,
             system_temp_override: None,
             volume_has_windows_dir: true,

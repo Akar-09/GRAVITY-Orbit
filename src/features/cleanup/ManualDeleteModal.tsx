@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Info, ShieldAlert } from "lucide-react";
+import { Folder, Info, ShieldAlert } from "lucide-react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { formatBytes } from "../../services/format/bytes";
@@ -27,7 +27,7 @@ export function ManualDeleteModal({
 }: ManualDeleteModalProps) {
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  // Focus Cancel initially so pressing Enter accidentally can never delete files
+  // Focus Cancel initially so pressing Enter accidentally can never remove files or folders
   useEffect(() => {
     if (open) {
       cancelBtnRef.current?.focus();
@@ -65,6 +65,37 @@ export function ManualDeleteModal({
     return null;
   }
 
+  const isRecycleBin = inspection.removalMode === "recycle_bin";
+  const hasDirectories = eligibleTargets.some(
+    (t) => t.entryKind === "directory",
+  );
+  const allDirectories = eligibleTargets.every(
+    (t) => t.entryKind === "directory",
+  );
+
+  const singularNoun = allDirectories ? "folder" : "file";
+  const pluralNoun = allDirectories
+    ? "folders"
+    : hasDirectories
+      ? "items"
+      : "files";
+
+  const heading = isRecycleBin
+    ? count === 1
+      ? `Move 1 ${singularNoun} to Recycle Bin?`
+      : `Move ${count.toLocaleString()} ${pluralNoun} to Recycle Bin?`
+    : count === 1
+      ? `Permanently delete 1 ${singularNoun}?`
+      : `Permanently delete ${count.toLocaleString()} ${pluralNoun}?`;
+
+  const confirmButtonText = isDeleting
+    ? isRecycleBin
+      ? "Moving to Recycle Bin…"
+      : "Deleting…"
+    : isRecycleBin
+      ? `Move to Recycle Bin (${count})`
+      : `Delete permanently (${count})`;
+
   return (
     <div
       role="dialog"
@@ -73,26 +104,39 @@ export function ManualDeleteModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-bg-modal-backdrop)] p-4"
     >
       <div className="w-full max-w-xl space-y-4 rounded-[var(--radius-lg)] border border-[var(--color-border-strong)] bg-[var(--color-bg-surface)] p-6 shadow-2xl">
-        {/* Heading & irreversible warning matching confirm.png */}
+        {/* Heading & clear action notice */}
         <div className="space-y-1.5">
           <h2
             id="manual-delete-dialog-title"
             className="text-lg font-semibold tracking-tight text-[var(--color-text-primary)]"
           >
-            {count === 1
-              ? "Permanently delete 1 file?"
-              : `Permanently delete ${count.toLocaleString()} files?`}
+            {heading}
           </h2>
-          <p
-            role="alert"
-            className="text-xs text-[var(--color-text-secondary)] tabular-nums"
-          >
-            <strong className="font-semibold text-[var(--color-text-primary)]">
-              {formatBytes(inspection.totalEstimatedBytes, unitSystem)}
-            </strong>{" "}
-            estimated &middot; This skips the Recycle Bin and can&rsquo;t be
-            undone. Permanent deletion cannot be undone.
-          </p>
+          {isRecycleBin ? (
+            <p
+              role="status"
+              className="text-xs text-[var(--color-text-secondary)] tabular-nums"
+            >
+              <strong className="font-semibold text-[var(--color-text-primary)]">
+                {formatBytes(inspection.totalEstimatedBytes, unitSystem)}
+              </strong>{" "}
+              estimated &middot; Sends the selected{" "}
+              {count === 1 ? singularNoun : pluralNoun} to the Windows Recycle
+              Bin so you can restore them if needed. Free space usually does not
+              increase until the Recycle Bin is emptied.
+            </p>
+          ) : (
+            <p
+              role="alert"
+              className="text-xs text-[var(--color-text-secondary)] tabular-nums"
+            >
+              <strong className="font-semibold text-[var(--color-text-primary)]">
+                {formatBytes(inspection.totalEstimatedBytes, unitSystem)}
+              </strong>{" "}
+              estimated &middot; This skips the Recycle Bin and can&rsquo;t be
+              undone. Permanent deletion cannot be undone.
+            </p>
+          )}
         </div>
 
         {/* Mixed-selection pruning banner when protected/unknown items were removed */}
@@ -141,9 +185,11 @@ export function ManualDeleteModal({
                 <div className="flex items-center gap-1 pt-0.5 text-[11px] text-[var(--color-text-secondary)]">
                   <Info className="h-3 w-3 shrink-0" aria-hidden="true" />
                   <span>
-                    Confirm below only if you want to permanently delete the
-                    remaining verified eligible{" "}
-                    {count === 1 ? "file" : "files"}.
+                    Confirm below only if you want to{" "}
+                    {isRecycleBin ? "move" : "permanently delete"} the remaining
+                    verified eligible{" "}
+                    {count === 1 ? singularNoun : pluralNoun}
+                    {isRecycleBin ? " to the Recycle Bin" : ""}.
                   </span>
                 </div>
               </div>
@@ -151,46 +197,64 @@ export function ManualDeleteModal({
           </div>
         ) : null}
 
-        {/* Verified eligible filenames, full paths, and estimated sizes ONLY */}
+        {/* Verified eligible filenames/folders, full paths, and estimated sizes ONLY */}
         <div className="max-h-60 divide-y divide-[var(--color-border-subtle)] overflow-y-auto rounded-[var(--radius-sm)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] text-xs">
-          {eligibleTargets.map((target) => (
-            <div
-              key={target.targetId}
-              className="flex items-start justify-between gap-3 px-3.5 py-2.5"
-            >
-              <div className="min-w-0 space-y-0.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-semibold text-[var(--color-text-primary)]">
-                    {target.name}
-                  </span>
-                  <Badge variant="neutral">
-                    {target.badgeLabel ?? "User file"}
-                  </Badge>
+          {eligibleTargets.map((target) => {
+            const isDir = target.entryKind === "directory";
+            const itemCount = target.itemCount ?? 1;
+            return (
+              <div
+                key={target.targetId}
+                className="flex items-start justify-between gap-3 px-3.5 py-2.5"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isDir ? (
+                      <Folder
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]"
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                    <span className="font-semibold text-[var(--color-text-primary)]">
+                      {target.name}
+                    </span>
+                    <Badge variant="neutral">
+                      {target.badgeLabel ??
+                        (isDir ? "User folder" : "User file")}
+                    </Badge>
+                    {isDir && itemCount > 1 ? (
+                      <span className="text-[10px] text-[var(--color-text-muted)] tabular-nums">
+                        {itemCount.toLocaleString()} items
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="selectable break-all font-mono text-[11px] text-[var(--color-text-secondary)]">
+                    {target.path}
+                  </div>
                 </div>
-                <div className="selectable break-all font-mono text-[11px] text-[var(--color-text-secondary)]">
-                  {target.path}
+                <div className="shrink-0 text-right font-mono text-xs font-semibold text-[var(--color-text-primary)] tabular-nums">
+                  {formatBytes(target.allocatedBytes, unitSystem)}
                 </div>
               </div>
-              <div className="shrink-0 text-right font-mono text-xs font-semibold text-[var(--color-text-primary)] tabular-nums">
-                {formatBytes(target.allocatedBytes, unitSystem)}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         <details className="text-[11px] text-[var(--color-text-secondary)]">
           <summary className="cursor-pointer font-medium select-none">
-            Details &middot; Safety checks before deletion
+            Details &middot; Safety checks before{" "}
+            {isRecycleBin ? "recycling" : "deletion"}
           </summary>
           <p className="mt-1.5 leading-relaxed">
-            GRAVITY rechecks each file&rsquo;s NTFS identity, single hard-link
-            count, size, timestamps, canonical path, Windows permissions, and
-            central OS/app/game protection on an exclusive file handle on{" "}
+            GRAVITY rechecks each item&rsquo;s NTFS identity, canonical path,
+            single hard-link count, absence of junctions/symlinks or protected
+            contents, Windows permissions, and central OS/app/game protection on{" "}
             <strong>
               {inspection.driveDisplayName} ({inspection.mountPoint})
             </strong>{" "}
-            immediately before deleting, and skips anything that changed or
-            became locked.
+            immediately before acting. If the Recycle Bin is unavailable on this
+            drive, GRAVITY leaves items untouched rather than permanently
+            deleting them silently.
           </p>
         </details>
 
@@ -204,11 +268,11 @@ export function ManualDeleteModal({
             Cancel
           </Button>
           <Button
-            variant="danger"
+            variant={isRecycleBin ? "primary" : "danger"}
             onClick={onConfirmDelete}
             disabled={isDeleting || count === 0}
           >
-            {isDeleting ? "Deleting…" : `Delete permanently (${count})`}
+            {confirmButtonText}
           </Button>
         </div>
       </div>

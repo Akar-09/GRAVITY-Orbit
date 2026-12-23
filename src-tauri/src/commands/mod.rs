@@ -2,6 +2,7 @@ pub mod cleanup;
 pub mod detective;
 pub mod drives;
 pub mod explorer;
+pub mod installed_apps;
 pub mod monitoring;
 pub mod scans;
 pub mod settings;

@@ -5,7 +5,7 @@ use tauri::State;
 use crate::domain::cleanup::{
     BatchSafetyInspectionResponse, CleanupBatchReport, CleanupConfirmationOperation,
     CleanupConfirmationSummary, CleanupOverviewSnapshot, CleanupPreviewSummary,
-    ManualDeleteInspectionSummary, PermanentDeleteReport, RestoreItemResponse,
+    ManualDeleteInspectionSummary, ManualRemovalMode, PermanentDeleteReport, RestoreItemResponse,
     RestoreResolutionStrategy,
 };
 use crate::domain::error::{AppError, AppResult};
@@ -268,14 +268,16 @@ pub async fn inspect_manual_delete_targets(
     state: State<'_, AppState>,
     volume_id: String,
     paths: Vec<String>,
+    removal_mode: Option<ManualRemovalMode>,
 ) -> AppResult<ManualDeleteInspectionSummary> {
     let app = state.inner().clone();
+    let mode = removal_mode.unwrap_or(ManualRemovalMode::RecycleBin);
     tokio::task::spawn_blocking(move || {
         app.cleanup
-            .inspect_manual_delete_targets(volume_id.trim(), &paths)
+            .inspect_manual_removal_targets(volume_id.trim(), &paths, mode)
     })
     .await
-    .map_err(|e| AppError::Internal(format!("Manual delete inspection worker failure: {e}")))?
+    .map_err(|e| AppError::Internal(format!("Manual removal inspection worker failure: {e}")))?
 }
 
 #[tauri::command]

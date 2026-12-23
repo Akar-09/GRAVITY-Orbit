@@ -3,6 +3,7 @@ import {
   ArrowUpRight,
   CheckSquare,
   Copy,
+  ExternalLink,
   FileText,
   Filter,
   Folder,
@@ -13,6 +14,7 @@ import {
   Loader2,
   Lock,
   RefreshCw,
+  RotateCcw,
   Scan,
   ShieldAlert,
   Trash2,
@@ -31,6 +33,11 @@ import { Button } from "../components/ui/Button";
 import { Card } from "../components/ui/Card";
 import { ErrorBanner } from "../components/ui/ErrorBanner";
 import { Skeleton } from "../components/ui/Skeleton";
+import { AppsGamesView } from "../features/apps/AppsGamesView";
+import {
+  findMatchingInstalledAppForPath,
+  useInstalledAppsStore,
+} from "../features/apps/installedAppsStore";
 import {
   buildVolumeScanKey,
   type FocusedFileInspectionTarget,
@@ -114,6 +121,8 @@ export function StorageExplorerPage({
   const appInfo = useSettingsStore((s) => s.appInfo);
   const platformProfile = resolvePlatformProfile(appInfo);
   const isManualDeleteSupported = platformProfile.supportsVerifiedManualDelete;
+  const isWindowsAppUninstallSupported =
+    platformProfile.supportsWindowsAppUninstall;
   const cap = selectedVolume?.capacity ?? null;
   const [showInlineMap, setShowInlineMap] = useState(false);
 
@@ -186,6 +195,19 @@ export function StorageExplorerPage({
   const revokeBackendAuthorizations = useManualDeleteStore(
     (s) => s.revokeBackendAuthorizations,
   );
+
+  const installedAppEntries = useInstalledAppsStore((s) => s.entries);
+  const installedAppsProtectedCount = useInstalledAppsStore(
+    (s) => s.protectedOrFilteredCount,
+  );
+  const installedAppsWarnings = useInstalledAppsStore((s) => s.warnings);
+  const isLoadingInstalledApps = useInstalledAppsStore((s) => s.isLoading);
+  const hasLoadedInstalledApps = useInstalledAppsStore((s) => s.hasLoaded);
+  const installedAppsError = useInstalledAppsStore((s) => s.error);
+  const activeUninstallSession = useInstalledAppsStore((s) => s.activeSession);
+  const loadInstalledApps = useInstalledAppsStore((s) => s.loadInstalledApps);
+  const openUninstallReview = useInstalledAppsStore((s) => s.openReview);
+
   const [isVerifyingPersonalFolder, setIsVerifyingPersonalFolder] =
     useState(false);
   const [personalFolderNotice, setPersonalFolderNotice] = useState<
@@ -195,8 +217,27 @@ export function StorageExplorerPage({
   const volumeId = selectedVolume?.volumeId ?? null;
   const scanId = usableScanSummary?.scanId ?? null;
   const hasNestedTree = Boolean(usableScanSummary?.hasNestedTree);
-  const browseMode =
+  const rawBrowseMode =
     volumeId !== null ? (browseModeByVolume[volumeId] ?? "folders") : "folders";
+  const browseMode =
+    rawBrowseMode === "apps_and_games" && !isWindowsAppUninstallSupported
+      ? "folders"
+      : rawBrowseMode;
+
+  useEffect(() => {
+    if (
+      isWindowsAppUninstallSupported &&
+      !hasLoadedInstalledApps &&
+      !isLoadingInstalledApps
+    ) {
+      void loadInstalledApps();
+    }
+  }, [
+    hasLoadedInstalledApps,
+    isLoadingInstalledApps,
+    isWindowsAppUninstallSupported,
+    loadInstalledApps,
+  ]);
 
   useEffect(() => {
     if (volumeId !== null && scanId !== null) {
@@ -374,7 +415,7 @@ export function StorageExplorerPage({
     () =>
       listing !== null
         ? (currentView?.items ?? listing.items).filter((row) => {
-            if (row.kind !== "file") {
+            if (row.kind !== "file" && row.kind !== "directory") {
               return true;
             }
             const fullKey = normalizeWinPathKey(
@@ -390,7 +431,10 @@ export function StorageExplorerPage({
     () =>
       listing !== null
         ? listing.treemapTiles.filter((tile) => {
-            if (tile.kind !== "file" || tile.isMapOnlyAggregate) {
+            if (
+              (tile.kind !== "file" && tile.kind !== "directory") ||
+              tile.isMapOnlyAggregate
+            ) {
               return true;
             }
             const fullKey = normalizeWinPathKey(
@@ -425,7 +469,7 @@ export function StorageExplorerPage({
       }
     } else if (listing !== null) {
       for (const row of visibleTableItems) {
-        if (row.kind !== "file") {
+        if (row.kind !== "file" && row.kind !== "directory") {
           continue;
         }
         if (paths.length >= 200) {
@@ -542,6 +586,26 @@ export function StorageExplorerPage({
       .map((r) => r.name);
     return detectGameFolderGuidance(listing.currentPath, directFiles);
   }, [listing, visibleTableItems]);
+
+  const matchedFolderApp = useMemo(() => {
+    if (!isWindowsAppUninstallSupported || !listing) {
+      return null;
+    }
+    return findMatchingInstalledAppForPath(
+      installedAppEntries,
+      listing.currentPath,
+    );
+  }, [installedAppEntries, isWindowsAppUninstallSupported, listing]);
+
+  const matchedFocusedApp = useMemo(() => {
+    if (!isWindowsAppUninstallSupported || !focusedFile) {
+      return null;
+    }
+    return findMatchingInstalledAppForPath(
+      installedAppEntries,
+      focusedFile.path,
+    );
+  }, [focusedFile, installedAppEntries, isWindowsAppUninstallSupported]);
 
   // Largest direct file in the current folder for the folder detail pane (focuses read-only on click!)
   const largestDirectFileInDir = useMemo(() => {
@@ -718,7 +782,8 @@ export function StorageExplorerPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {volumeId !== null && hasNestedTree ? (
+          {volumeId !== null &&
+          (hasNestedTree || isWindowsAppUninstallSupported) ? (
             <div
               role="group"
               aria-label="Files browse mode"
@@ -740,25 +805,48 @@ export function StorageExplorerPage({
               >
                 Folders
               </button>
-              <button
-                type="button"
-                aria-pressed={browseMode === "largest_files"}
-                onClick={() => {
-                  setReadOnlyProtectedView(
-                    volumeId,
-                    activeLargestScope === "system_and_protected",
-                  );
-                  revokeBackendAuthorizations({ volumeId });
-                  setBrowseMode(volumeId, "largest_files");
-                }}
-                className={`cursor-pointer rounded-lg px-2.5 py-1.5 font-medium transition-colors ${
-                  browseMode === "largest_files"
-                    ? "bg-[var(--color-bg-elevated)] text-[var(--color-text-primary)]"
-                    : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
-                }`}
-              >
-                Large user files
-              </button>
+              {hasNestedTree ? (
+                <button
+                  type="button"
+                  aria-pressed={browseMode === "largest_files"}
+                  onClick={() => {
+                    setReadOnlyProtectedView(
+                      volumeId,
+                      activeLargestScope === "system_and_protected",
+                    );
+                    revokeBackendAuthorizations({ volumeId });
+                    setBrowseMode(volumeId, "largest_files");
+                  }}
+                  className={`cursor-pointer rounded-lg px-2.5 py-1.5 font-medium transition-colors ${
+                    browseMode === "largest_files"
+                      ? "bg-[var(--color-bg-elevated)] text-[var(--color-text-primary)]"
+                      : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+                  }`}
+                >
+                  Large user files
+                </button>
+              ) : null}
+              {isWindowsAppUninstallSupported ? (
+                <button
+                  type="button"
+                  aria-pressed={browseMode === "apps_and_games"}
+                  onClick={() => {
+                    setReadOnlyProtectedView(volumeId, false);
+                    revokeBackendAuthorizations({ volumeId });
+                    clearVolumeSelection(volumeId);
+                    focusFileForInspection(volumeId, null);
+                    setBrowseMode(volumeId, "apps_and_games");
+                    void loadInstalledApps();
+                  }}
+                  className={`cursor-pointer rounded-lg px-2.5 py-1.5 font-medium transition-colors ${
+                    browseMode === "apps_and_games"
+                      ? "bg-[var(--color-bg-elevated)] text-[var(--color-text-primary)]"
+                      : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+                  }`}
+                >
+                  Apps &amp; games
+                </button>
+              ) : null}
             </div>
           ) : null}
 
@@ -901,8 +989,37 @@ export function StorageExplorerPage({
         </Card>
       ) : null}
 
+      {/* Compact Apps & games view (Windows only — hidden on Linux & macOS) */}
+      {browseMode === "apps_and_games" && isWindowsAppUninstallSupported ? (
+        <Card>
+          <AppsGamesView
+            volumes={volumes}
+            selectedVolume={selectedVolume}
+            entries={installedAppEntries}
+            protectedOrFilteredCount={installedAppsProtectedCount}
+            warnings={installedAppsWarnings}
+            isLoading={isLoadingInstalledApps}
+            error={installedAppsError}
+            unitSystem={unitSystem}
+            activeSessionAppId={
+              activeUninstallSession &&
+              activeUninstallSession.status !== "cancelled"
+                ? activeUninstallSession.appId
+                : null
+            }
+            onRefresh={() => {
+              void loadInstalledApps();
+            }}
+            onStartUninstallReview={openUninstallReview}
+          />
+        </Card>
+      ) : null}
+
       {/* Unscanned drive state */}
-      {selectedVolume && !usableScanSummary && !isScanningThisVolume ? (
+      {browseMode !== "apps_and_games" &&
+      selectedVolume &&
+      !usableScanSummary &&
+      !isScanningThisVolume ? (
         <Card className="flex flex-col items-center justify-center gap-3 py-12 text-center">
           <Folder
             className="h-8 w-8 text-[var(--color-accent-text)]"
@@ -932,7 +1049,9 @@ export function StorageExplorerPage({
       ) : null}
 
       {/* Main Master-Detail Workspace */}
-      {selectedVolume && usableScanSummary ? (
+      {browseMode !== "apps_and_games" &&
+      selectedVolume &&
+      usableScanSummary ? (
         usableScanSummary.hasNestedTree ? (
           <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
             {/* Left Column (~66%) */}
@@ -1362,17 +1481,46 @@ export function StorageExplorerPage({
                     }}
                   />
 
-                  {/* Contextual Game Launcher Uninstall Guidance */}
-                  {gameGuidance ? (
+                  {/* Contextual Game / App Launcher Uninstall Guidance (upgraded to verified button when eligible) */}
+                  {gameGuidance || matchedFolderApp ? (
                     <div
                       role="note"
-                      className="flex items-center gap-2.5 rounded-[var(--radius-sm)] border border-[var(--color-warning-banner-border)] bg-[var(--color-warning-banner-bg)] px-3.5 py-2.5 text-xs font-medium text-[var(--color-warning)]"
+                      className="flex flex-wrap items-center justify-between gap-2.5 rounded-[var(--radius-sm)] border border-[var(--color-warning-banner-border)] bg-[var(--color-warning-banner-bg)] px-3.5 py-2.5 text-xs font-medium text-[var(--color-warning)]"
                     >
-                      <TriangleAlert
-                        className="h-4 w-4 shrink-0"
-                        aria-hidden="true"
-                      />
-                      <span>{gameGuidance.uninstallBanner}</span>
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <TriangleAlert
+                          className="h-4 w-4 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {gameGuidance?.uninstallBanner ??
+                            `To uninstall ${matchedFolderApp!.displayName}, use ${matchedFolderApp!.launcherDisplayName}.`}
+                        </span>
+                      </div>
+                      {matchedFolderApp ? (
+                        matchedFolderApp.canUninstall ? (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() =>
+                              openUninstallReview(matchedFolderApp)
+                            }
+                            icon={
+                              <ExternalLink
+                                className="h-3.5 w-3.5"
+                                aria-hidden="true"
+                              />
+                            }
+                          >
+                            {matchedFolderApp.actionLabel}
+                          </Button>
+                        ) : (
+                          <span className="text-[11px] font-normal text-[var(--color-text-secondary)]">
+                            {matchedFolderApp.uninstallUnavailableReason ??
+                              "Direct uninstall unavailable for this launcher."}
+                          </span>
+                        )
+                      ) : null}
                     </div>
                   ) : null}
 
@@ -1493,10 +1641,23 @@ export function StorageExplorerPage({
                           }
                         : undefined
                     }
+                    onRequestRecycleSelectedFiles={
+                      isManualDeleteSupported
+                        ? () => {
+                            void openConfirmationForSelectedFiles(
+                              volumeId,
+                              "recycle_bin",
+                            );
+                          }
+                        : undefined
+                    }
                     onRequestDeleteSelectedFiles={
                       isManualDeleteSupported
                         ? () => {
-                            void openConfirmationForSelectedFiles(volumeId);
+                            void openConfirmationForSelectedFiles(
+                              volumeId,
+                              "permanent_delete",
+                            );
                           }
                         : undefined
                     }
@@ -1547,20 +1708,36 @@ export function StorageExplorerPage({
                           aria-hidden="true"
                           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] text-[var(--color-accent-text)]"
                         >
-                          <FileText className="h-5 w-5" />
+                          {selectedFilesList.every(
+                            (f) => f.entryKind === "directory",
+                          ) ? (
+                            <Folder className="h-5 w-5" />
+                          ) : (
+                            <FileText className="h-5 w-5" />
+                          )}
                         </span>
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
                             <h2 className="truncate text-[15px] font-semibold text-[var(--color-text-primary)]">
                               {selectedFilesList.length === 1
                                 ? selectedFilesList[0]!.name
-                                : `${selectedFilesList.length.toLocaleString()} user files selected`}
+                                : `${selectedFilesList.length.toLocaleString()} ${
+                                    selectedFilesList.every(
+                                      (f) => f.entryKind === "directory",
+                                    )
+                                      ? "folders"
+                                      : selectedFilesList.some(
+                                            (f) => f.entryKind === "directory",
+                                          )
+                                        ? "items"
+                                        : "user files"
+                                  } selected`}
                             </h2>
                           </div>
                           <div className="selectable truncate font-mono text-[11px] text-[var(--color-text-secondary)]">
                             {selectedFilesList.length === 1
                               ? selectedFilesList[0]!.path
-                              : `${formatOrbitDriveTitle(selectedVolume)} · verified user files`}
+                              : `${formatOrbitDriveTitle(selectedVolume)} · verified selection`}
                           </div>
                         </div>
                       </div>
@@ -1649,10 +1826,30 @@ export function StorageExplorerPage({
                         variant="primary"
                         size="lg"
                         onClick={() => {
-                          void openConfirmationForSelectedFiles(volumeId);
+                          void openConfirmationForSelectedFiles(
+                            volumeId,
+                            "recycle_bin",
+                          );
                         }}
                         icon={
-                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                          <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                        }
+                        className="w-full"
+                      >
+                        Move to Recycle Bin…
+                      </Button>
+
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          void openConfirmationForSelectedFiles(
+                            volumeId,
+                            "permanent_delete",
+                          );
+                        }}
+                        icon={
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         }
                         className="w-full"
                       >
@@ -1667,7 +1864,7 @@ export function StorageExplorerPage({
                             void showInExplorer(
                               volumeId,
                               selectedFilesList[0]!.path,
-                              true,
+                              selectedFilesList[0]!.entryKind !== "directory",
                             );
                           }}
                           icon={
@@ -1815,6 +2012,34 @@ export function StorageExplorerPage({
                             {focusedLiveSafety?.uninstallGuidance ??
                               focusedFile.safetyHint?.uninstallGuidance}
                           </p>
+                        ) : null}
+                        {matchedFocusedApp ? (
+                          matchedFocusedApp.canUninstall ? (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() =>
+                                openUninstallReview(matchedFocusedApp)
+                              }
+                              icon={
+                                <ExternalLink
+                                  className="h-3.5 w-3.5"
+                                  aria-hidden="true"
+                                />
+                              }
+                              className="w-full"
+                            >
+                              {matchedFocusedApp.actionLabel}
+                            </Button>
+                          ) : (
+                            <p className="rounded-[var(--radius-sm)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-2.5 py-2 text-[11px] text-[var(--color-text-secondary)]">
+                              <strong className="text-[var(--color-text-primary)]">
+                                Uninstall unavailable:
+                              </strong>{" "}
+                              {matchedFocusedApp.uninstallUnavailableReason ??
+                                "No verified direct uninstall route exists for this provider."}
+                            </p>
+                          )
                         ) : null}
                         {isManualDeleteSupported &&
                         focusedIsUnverifiedPersonalFolder &&
@@ -2065,6 +2290,35 @@ export function StorageExplorerPage({
                           cannot be selected or deleted in GRAVITY.
                         </p>
                       </div>
+                    ) : null}
+
+                    {matchedFolderApp && !isReadOnlyProtectedView ? (
+                      matchedFolderApp.canUninstall ? (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => openUninstallReview(matchedFolderApp)}
+                          icon={
+                            <ExternalLink
+                              className="h-3.5 w-3.5"
+                              aria-hidden="true"
+                            />
+                          }
+                          className="w-full"
+                        >
+                          {matchedFolderApp.actionLabel}
+                        </Button>
+                      ) : (
+                        <div className="space-y-1.5 rounded-[var(--radius-sm)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] p-3 text-[11px] text-[var(--color-text-secondary)]">
+                          <div className="font-semibold text-[var(--color-text-primary)]">
+                            Uninstall unavailable ({matchedFolderApp.displayName})
+                          </div>
+                          <p className="leading-snug">
+                            {matchedFolderApp.uninstallUnavailableReason ??
+                              "No verified direct uninstall route is supported for this provider."}
+                          </p>
+                        </div>
+                      )
                     ) : null}
 
                     {listing && !isReadOnlyProtectedView ? (

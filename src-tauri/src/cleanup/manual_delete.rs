@@ -7,10 +7,14 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use crate::cleanup::safety_policy::{
-    evaluate_live_file_safety, map_reason_code_to_manual_block_reason, SafetyPolicyContext,
+    evaluate_live_entry_safety, map_reason_code_to_manual_block_reason, SafetyPolicyContext,
+    MAX_FOLDER_EXEC_VERIFY_ENTRIES,
 };
-use crate::domain::cleanup::{ManualDeleteInspectionSummary, ManualDeleteTargetInspection};
-use crate::domain::platform::{normalize_path_key_for_os, FileObjectId};
+use crate::domain::cleanup::{
+    CleanupEntryKind, ManualDeleteInspectionSummary, ManualDeleteTargetInspection,
+    ManualRemovalMode,
+};
+use crate::domain::platform::{is_same_or_descendant_key, normalize_path_key_for_os, FileObjectId};
 use crate::platform::CleanupFsOps;
 
 pub const MAX_MANUAL_DELETE_TARGETS: usize = 200;
@@ -19,9 +23,13 @@ pub const MANUAL_DELETE_SESSION_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
 pub struct ManualVerifiedIdentity {
+    pub entry_kind: CleanupEntryKind,
     pub canonical_mount_path: PathBuf,
     pub logical_bytes: u64,
     pub allocated_bytes: u64,
+    pub item_count: u64,
+    pub files_count: u64,
+    pub dirs_count: u64,
     pub modified_time_100ns: u64,
     pub creation_time_100ns: u64,
     pub file_id: FileObjectId,
@@ -39,9 +47,10 @@ pub struct StoredManualDeleteSession {
     pub created_at: Instant,
     pub volume_id: String,
     pub mount_root: PathBuf,
-    /// Strictly contains ONLY verified eligible files (`can_remove == true`, single hard link,
-    /// unlocked, non-protected). Blocked/protected/unknown items from a mixed selection are
-    /// stripped before session creation so they can never reach execution.
+    pub removal_mode: ManualRemovalMode,
+    /// Strictly contains ONLY verified eligible files or folders (`can_remove == true`, single
+    /// hard link, unlocked, non-protected, zero descendant junctions/protected items).
+    /// Blocked/protected/unknown items from a mixed selection are stripped before session creation.
     pub entries: Vec<VerifiedManualTargetEntry>,
 }
 
@@ -53,6 +62,7 @@ pub struct InspectManualBatchParams<'a> {
     pub mount_root: &'a Path,
     pub cluster_bytes: u64,
     pub raw_paths: &'a [String],
+    pub removal_mode: ManualRemovalMode,
     pub fs_ops: &'a dyn CleanupFsOps,
     pub policy_ctx: SafetyPolicyContext<'a>,
     pub now_utc: DateTime<Utc>,
@@ -65,6 +75,7 @@ pub fn inspect_manual_delete_batch(
     Option<StoredManualDeleteSession>,
 ) {
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut accepted_dir_keys: Vec<String> = Vec::new();
     let mut targets: Vec<ManualDeleteTargetInspection> = Vec::new();
     let mut eligible_targets: Vec<ManualDeleteTargetInspection> = Vec::new();
     let mut excluded_targets: Vec<ManualDeleteTargetInspection> = Vec::new();
@@ -94,19 +105,30 @@ pub fn inspect_manual_delete_batch(
             continue;
         }
 
-        let verdict = evaluate_live_file_safety(
+        let verdict = evaluate_live_entry_safety(
             trimmed,
             &params.policy_ctx,
             params.fs_ops,
             params.cluster_bytes,
             params.now_utc,
+            true,
+            MAX_FOLDER_EXEC_VERIFY_ENTRIES,
         );
 
-        if let Some(ref canon_str) = verdict.item.canonical_path {
-            let canon_key = normalize_path_key_for_os(Path::new(canon_str), os_family);
-            if !canon_key.is_empty()
-                && canon_key != verdict.item.normalized_path_key
-                && !seen_keys.insert(canon_key)
+        let canon_key = verdict
+            .item
+            .canonical_path
+            .as_deref()
+            .map(|c| normalize_path_key_for_os(Path::new(c), os_family))
+            .unwrap_or_default();
+        if !canon_key.is_empty() {
+            if canon_key != verdict.item.normalized_path_key && !seen_keys.insert(canon_key.clone())
+            {
+                continue;
+            }
+            if accepted_dir_keys
+                .iter()
+                .any(|dir_key| is_same_or_descendant_key(&canon_key, dir_key))
             {
                 continue;
             }
@@ -130,14 +152,24 @@ pub fn inspect_manual_delete_batch(
             }
         }
 
-        if verdict.item.can_manual_delete {
+        let allowed_for_mode = match params.removal_mode {
+            ManualRemovalMode::RecycleBin => verdict.item.can_recycle,
+            ManualRemovalMode::PermanentDelete => verdict.item.can_manual_delete,
+        };
+
+        if allowed_for_mode {
             if let Some(verified) = verdict.verified_identity {
+                if verified.entry_kind == CleanupEntryKind::Directory && !canon_key.is_empty() {
+                    accepted_dir_keys.push(canon_key);
+                }
                 total_estimated_bytes =
                     total_estimated_bytes.saturating_add(verified.allocated_bytes);
                 let insp = ManualDeleteTargetInspection {
                     target_id,
                     name: file_name,
                     path: effective_path,
+                    entry_kind: verified.entry_kind,
+                    item_count: verified.item_count,
                     logical_bytes: verified.logical_bytes,
                     allocated_bytes: verified.allocated_bytes,
                     can_remove: true,
@@ -156,9 +188,13 @@ pub fn inspect_manual_delete_batch(
                 eligible_entries.push(VerifiedManualTargetEntry {
                     inspection: insp,
                     verified_identity: ManualVerifiedIdentity {
+                        entry_kind: verified.entry_kind,
                         canonical_mount_path: verified.canonical_mount_path,
                         logical_bytes: verified.logical_bytes,
                         allocated_bytes: verified.allocated_bytes,
+                        item_count: verified.item_count,
+                        files_count: verified.files_count,
+                        dirs_count: verified.dirs_count,
                         modified_time_100ns: verified.modified_time_100ns,
                         creation_time_100ns: verified.creation_time_100ns,
                         file_id: verified.file_id,
@@ -177,6 +213,8 @@ pub fn inspect_manual_delete_batch(
             target_id,
             name: file_name,
             path: effective_path,
+            entry_kind: verdict.item.entry_kind,
+            item_count: 1,
             logical_bytes: verdict.item.logical_bytes,
             allocated_bytes: verdict.item.allocated_bytes,
             can_remove: false,
@@ -205,6 +243,7 @@ pub fn inspect_manual_delete_batch(
             created_at: Instant::now(),
             volume_id: params.volume_id.to_string(),
             mount_root: params.mount_root.to_path_buf(),
+            removal_mode: params.removal_mode,
             entries: eligible_entries,
         })
     };
@@ -218,6 +257,7 @@ pub fn inspect_manual_delete_batch(
         volume_id: params.volume_id.to_string(),
         drive_display_name: params.drive_display_name.to_string(),
         mount_point: params.mount_point.to_string(),
+        removal_mode: params.removal_mode,
         targets,
         eligible_targets,
         excluded_targets,

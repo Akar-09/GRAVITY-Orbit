@@ -311,7 +311,7 @@ export function StorageTreemapChart({
       if (
         !tile ||
         tile.isMapOnlyAggregate ||
-        tile.kind !== "file" ||
+        (tile.kind !== "file" && tile.kind !== "directory") ||
         !callbacksRef.current.onOpenFileContextMenu
       ) {
         return;
@@ -324,6 +324,7 @@ export function StorageTreemapChart({
         {
           path: joinWinPath(currentPathRef.current, tile.name),
           name: tile.name,
+          entryKind: tile.kind === "directory" ? "directory" : "file",
           estimatedBytes: tile.allocatedBytes,
         },
       );
@@ -419,7 +420,7 @@ export function StorageTreemapChart({
       ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--color-text-secondary)]">
-        <span>Click any folder block to drill inside · Click a file block to reveal in table</span>
+        <span>Click any folder block to drill inside · Right-click any eligible file or folder for actions</span>
         <span className="font-mono">Estimated on-disk size</span>
       </div>
     </div>
