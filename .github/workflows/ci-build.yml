@@ -1,4 +1,4 @@
-name: GRAVITY Intel macOS Verification Retry
+name: GRAVITY Apple Silicon macOS 26 Verification Retry
 
 # Reviewable multi-OS build and native verification workflow.
 # Artifact-only: minimal read-only permissions, never creates tags, never publishes releases,
@@ -30,11 +30,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15-intel
-            rust_target: x86_64-apple-darwin
-            arch_label: x64
-            expected_uname_m: x86_64
-            expected_lipo_arch: x86_64
+          - runner: macos-26
+            rust_target: aarch64-apple-darwin
+            arch_label: arm64
+            expected_uname_m: arm64
+            expected_lipo_arch: arm64
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
