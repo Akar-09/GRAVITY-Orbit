@@ -842,11 +842,13 @@ fn native_windows_ci_recycle_bin_junction_and_direct_app_uninstall() {
         "subst Recycle Bin refusal MUST leave folder untouched (never silent permanent delete!)"
     );
 
-    // 4. Compile & register a disposable official vendor uninstaller inside <subst>:\Apps\GravityCiFixtureApp
+    // 4. Compile & register a disposable official vendor uninstaller inside <subst>:\Apps\OrbitCiFixtureApp
     //    (cleanly outside Temp), verify AppUninstallCoordinator executes it directly, removes HKCU key &
     //    payload, binds a fresh rescan, and removes the app from catalog!
-    let unique_id = format!("GravityCiFixtureApp_{}", std::process::id());
-    let display_name = format!("GRAVITY CI Disposable Fixture ({})", std::process::id());
+    let unique_id = format!("OrbitCiFixtureApp_{}", std::process::id());
+    // A GRAVITY-prefixed name is intentionally excluded by the self-uninstall guard.
+    // Only a third-party fixture belongs in the positive uninstall flow.
+    let display_name = format!("Orbit Sandbox Fixture App ({})", std::process::id());
     let app_install_dir = subst_root.join("Apps").join(&unique_id);
     fs::create_dir_all(&app_install_dir).expect("mkdir app_install_dir");
     let payload_path = app_install_dir.join("payload_8mb.bin");
@@ -929,7 +931,7 @@ public static class CiFixtureUninstaller {{
     }
 
     for (val_name, val_data) in [
-        ("Publisher", "GRAVITY CI Disposable Fixture".to_string()),
+        ("Publisher", "Orbit Sandbox Fixture App".to_string()),
         ("DisplayVersion", "1.0.0".to_string()),
         ("InstallLocation", app_install_dir.display().to_string()),
         ("UninstallString", format!("\"{}\"", uninst_exe.display())),
