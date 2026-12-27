@@ -747,7 +747,11 @@ fn native_windows_ci_recycle_bin_junction_and_direct_app_uninstall() {
                 ManualRemovalMode::RecycleBin,
             )
             .expect("inspect fixed-drive recycle file");
-        assert_eq!(fixed_rb_insp.removable_count, 1);
+        assert_eq!(
+            fixed_rb_insp.removable_count, 1,
+            "fixed-drive recycle fixture excluded: {:?}",
+            fixed_rb_insp.excluded_targets
+        );
         let fixed_rb_report = cleanup
             .execute_manual_delete(&fixed_rb_insp.session_id)
             .expect("fixed-drive recycle returns structured report");

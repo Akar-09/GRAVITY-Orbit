@@ -1,4 +1,4 @@
-name: GRAVITY Apple Silicon macOS 26 Verification Retry
+name: GRAVITY Windows verification
 
 # Reviewable multi-OS build and native verification workflow.
 # Artifact-only: minimal read-only permissions, never creates tags, never publishes releases,
@@ -23,29 +23,21 @@ env:
   GRAVITY_RELEASE_VERSION: "1.4.0"
 
 jobs:
-  macos:
-    name: macOS ${{ matrix.arch_label }} (${{ matrix.runner }} native build & launch check)
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-26
-            rust_target: aarch64-apple-darwin
-            arch_label: arm64
-            expected_uname_m: arm64
-            expected_lipo_arch: arm64
+  windows-x64:
+    name: Windows x64 (Standard NSIS Upgrade + Portable + Quality Gates)
+    runs-on: windows-latest
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Verify native macOS runner OS and architecture
+      - name: Verify host OS and architecture
+        shell: pwsh
         run: |
-          sw_vers
-          uname -a
-          ACTUAL_ARCH="$(uname -m)"
-          echo "Runner arch: $ACTUAL_ARCH (expected: ${{ matrix.expected_uname_m }})"
-          test "$ACTUAL_ARCH" = "${{ matrix.expected_uname_m }}"
+          Write-Host "OS: $([System.Environment]::OSVersion.VersionString)"
+          Write-Host "Arch: $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne "X64") {
+            throw "Expected X64 Windows runner"
+          }
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -53,17 +45,15 @@ jobs:
           node-version: "22"
           cache: npm
 
-      - name: Setup Rust stable toolchain (${{ matrix.rust_target }})
+      - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
           components: rustfmt, clippy
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "src-tauri -> target"
-          key: macos-${{ matrix.runner }}-${{ matrix.rust_target }}
 
       - name: Install frontend dependencies
         run: npm ci
@@ -74,132 +64,71 @@ jobs:
           npm run lint
           npm run test -- --run
 
-      - name: Run Rust formatting, Clippy, and native macOS unit + E2E smoke tests (${{ matrix.arch_label }})
+      - name: Run Rust formatting, Clippy, unit tests, and Windows direct-management integration suite
         run: |
           cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-          cargo clippy --manifest-path src-tauri/Cargo.toml --target ${{ matrix.rust_target }} --all-targets -- -D warnings
-          cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.rust_target }}
-          cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.rust_target }} --test unix_native_smoke -- --nocapture
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1 --nocapture
+          $libExit = $LASTEXITCODE
+          cargo test --manifest-path src-tauri/Cargo.toml
+          $allExit = $LASTEXITCODE
+          cargo test --manifest-path src-tauri/Cargo.toml --test windows_direct_mgmt_smoke -- --nocapture
+          if ($libExit -ne 0 -or $allExit -ne 0 -or $LASTEXITCODE -ne 0) { throw "Windows Rust checks failed" }
 
-      - name: Build unsigned macOS .app and .dmg (${{ matrix.arch_label }}, path-remapped)
+      - name: Build unsigned Windows x64 NSIS installer and portable archive (path-remapped)
+        shell: pwsh
         run: |
-          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/gravity-src --remap-path-prefix=${CARGO_HOME_DIR}=/cargo-home --remap-path-prefix=${HOME}=/build-home"
-          npx tauri build --target ${{ matrix.rust_target }} --bundles app,dmg
+          $sep = [char]0x1f
+          $ws = (Get-Location).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
+          $env:CARGO_ENCODED_RUSTFLAGS = @(
+            "--remap-path-prefix=$ws=/gravity-src",
+            "--remap-path-prefix=$cargoHome=/cargo-home",
+            "--remap-path-prefix=$HOME=/build-home"
+          ) -join $sep
+          npx tauri build --bundles nsis
 
-          mkdir -p "artifacts/macos-${{ matrix.arch_label }}"
-          DMG_SRC="$(ls -1 src-tauri/target/${{ matrix.rust_target }}/release/bundle/dmg/*.dmg | head -n 1)"
-          test -f "$DMG_SRC"
-          DMG_NAME="GRAVITY_${GRAVITY_RELEASE_VERSION}_macos_${{ matrix.arch_label }}-UNSIGNED.dmg"
-          DMG_OUT="artifacts/macos-${{ matrix.arch_label }}/$DMG_NAME"
-          cp "$DMG_SRC" "$DMG_OUT"
-          (cd "artifacts/macos-${{ matrix.arch_label }}" && shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256")
+          New-Item -ItemType Directory -Force -Path "artifacts/windows-x64" | Out-Null
+          $exe = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if (-not $exe) { throw "NSIS installer not produced" }
 
-      - name: Verify DMG layout, Mach-O arch, signing & notarization status, real native app launch, clean quit, remove, and reinstall
+          $ver = $env:GRAVITY_RELEASE_VERSION
+          $outName = "GRAVITY_${ver}_windows_x64-setup-UNSIGNED.exe"
+          $outPath = Join-Path "artifacts/windows-x64" $outName
+          Copy-Item -LiteralPath $exe.FullName -Destination $outPath -Force
+          $hash = (Get-FileHash -LiteralPath $outPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $outName" | Set-Content -LiteralPath "$outPath.sha256" -Encoding ascii
+
+          # Stage portable archive alongside installer
+          $portStage = Join-Path $env:TEMP "gravity-ci-win-portable"
+          if (Test-Path -LiteralPath $portStage) { Remove-Item -LiteralPath $portStage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $portStage | Out-Null
+          Copy-Item -LiteralPath "src-tauri/target/release/gravity.exe" -Destination (Join-Path $portStage "gravity.exe") -Force
+          Copy-Item -LiteralPath "README.md" -Destination (Join-Path $portStage "README.md") -Force
+          Copy-Item -LiteralPath "docs/FILE_DELETION_SAFETY_REPORT.md" -Destination (Join-Path $portStage "FILE_DELETION_SAFETY_REPORT.md") -Force
+          Copy-Item -LiteralPath "docs/DIRECT_DRIVE_MANAGEMENT_REPORT.md" -Destination (Join-Path $portStage "DIRECT_DRIVE_MANAGEMENT_REPORT.md") -Force
+          $portName = "GRAVITY_${ver}_windows_x64-UNSIGNED.zip"
+          $portPath = Join-Path (Resolve-Path "artifacts/windows-x64").Path $portName
+          Compress-Archive -Path "$portStage\*" -DestinationPath $portPath -Force
+          $portHash = (Get-FileHash -LiteralPath $portPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$portHash  $portName" | Set-Content -LiteralPath "$portPath.sha256" -Encoding ascii
+
+      - name: Verify standard Windows installer clean install, v1.3.0 upgrade, DB preservation, launch/shutdown, uninstall, and reinstall
+        shell: pwsh
         run: |
-          set -euo pipefail
-          DMG_OUT="artifacts/macos-${{ matrix.arch_label }}/GRAVITY_${GRAVITY_RELEASE_VERSION}_macos_${{ matrix.arch_label }}-UNSIGNED.dmg"
-          MOUNT_DIR="$(mktemp -d /tmp/gravity-dmg-mount.XXXXXX)"
-          INSTALL_DIR="$(mktemp -d /tmp/gravity-apps-test.XXXXXX)"
-          ISO_DATA="$(mktemp -d /tmp/gravity-mac-data.XXXXXX)"
-          ISO_KEY="gravity.ci.mac.${{ matrix.arch_label }}.smoke"
+          $ver = $env:GRAVITY_RELEASE_VERSION
+          $installerPath = (Resolve-Path "artifacts/windows-x64/GRAVITY_${ver}_windows_x64-setup-UNSIGNED.exe").Path
+          $releaseExePath = (Resolve-Path "src-tauri/target/release/gravity.exe").Path
+          $baselineUrl = "https://github.com/${{ github.repository }}/releases/download/v1.3.0/GRAVITY_1.3.0_windows_x64-setup-UNSIGNED.exe"
+          & "scripts/ci/verify-windows-standard-installer.ps1" `
+            -NewInstallerPath $installerPath `
+            -ExpectedReleaseExePath $releaseExePath `
+            -BaselineV130Url $baselineUrl `
+            -ExpectedVersion $ver
 
-          cleanup_dirs() {
-            hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
-            rm -rf "$MOUNT_DIR" "$INSTALL_DIR" "$ISO_DATA"
-          }
-          trap cleanup_dirs EXIT
-
-          hdiutil attach "$DMG_OUT" -readonly -nobrowse -mountpoint "$MOUNT_DIR"
-          test -d "$MOUNT_DIR/GRAVITY.app"
-          test -f "$MOUNT_DIR/GRAVITY.app/Contents/Info.plist"
-          test -f "$MOUNT_DIR/GRAVITY.app/Contents/Resources/icon.icns"
-
-          # Copy GRAVITY.app out of DMG into isolated test Applications directory (mirroring drag-to-Applications)
-          ditto "$MOUNT_DIR/GRAVITY.app" "$INSTALL_DIR/GRAVITY.app"
-          hdiutil detach "$MOUNT_DIR"
-
-          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INSTALL_DIR/GRAVITY.app/Contents/Info.plist")"
-          test -n "$EXEC_NAME"
-          BIN_PATH="$INSTALL_DIR/GRAVITY.app/Contents/MacOS/$EXEC_NAME"
-          test -x "$BIN_PATH"
-          ACTUAL_LIPO="$(lipo -archs "$BIN_PATH")"
-          echo "Verified Mach-O arch: $ACTUAL_LIPO"
-          test "$ACTUAL_LIPO" = "${{ matrix.expected_lipo_arch }}"
-
-          echo "=== Code signing status (expected unsigned/ad-hoc testing candidate) ==="
-          codesign -dv --verbose=2 "$INSTALL_DIR/GRAVITY.app" 2>&1 || true
-          echo "=== Gatekeeper / notarization assessment (spctl) ==="
-          spctl -a -vv --type execute "$INSTALL_DIR/GRAVITY.app" 2>&1 || true
-
-          run_macos_launch_smoke() {
-            local phase="$1"
-            echo "=== Packaged macOS .app native launch smoke ($phase) ==="
-            local prev_ready_count
-            prev_ready_count="$( (grep -h "GRAVITY backend initialization complete" "$ISO_DATA"/logs/*.log 2>/dev/null || true) | wc -l | tr -d ' ' )"
-            GRAVITY_APP_DATA_DIR="$ISO_DATA" \
-            GRAVITY_INSTANCE_KEY="$ISO_KEY" \
-            "$BIN_PATH" >"$ISO_DATA/launch_${phase}.log" 2>&1 &
-            local app_pid=$!
-
-            local ready=0
-            for _ in $(seq 1 40); do
-              if ! kill -0 "$app_pid" 2>/dev/null; then
-                echo "ERROR: Packaged GRAVITY.app exited prematurely during $phase" >&2
-                cat "$ISO_DATA/launch_${phase}.log" || true
-                cat "$ISO_DATA"/logs/*.log 2>/dev/null || true
-                exit 1
-              fi
-              local cur_ready_count
-              cur_ready_count="$( (grep -h "GRAVITY backend initialization complete" "$ISO_DATA"/logs/*.log 2>/dev/null || true) | wc -l | tr -d ' ' )"
-              if [ -f "$ISO_DATA/gravity.db" ] && [ "$cur_ready_count" -gt "$prev_ready_count" ]; then
-                ready=1
-                break
-              fi
-              sleep 0.5
-            done
-            if [ "$ready" -ne 1 ]; then
-              echo "ERROR: Packaged GRAVITY.app did not finish startup within 20s ($phase)" >&2
-              kill "$app_pid" 2>/dev/null || true
-              cat "$ISO_DATA/launch_${phase}.log" || true
-              cat "$ISO_DATA"/logs/*.log 2>/dev/null || true
-              exit 1
-            fi
-
-            grep -q "Initializing GRAVITY v${GRAVITY_RELEASE_VERSION} backend" "$ISO_DATA"/logs/*.log
-            GRAVITY_APP_DATA_DIR="$ISO_DATA" GRAVITY_INSTANCE_KEY="$ISO_KEY" "$BIN_PATH" --shutdown-existing
-            for _ in $(seq 1 30); do
-              if ! kill -0 "$app_pid" 2>/dev/null; then
-                break
-              fi
-              sleep 0.5
-            done
-            if kill -0 "$app_pid" 2>/dev/null; then
-              echo "ERROR: Packaged GRAVITY.app did not exit cleanly after --shutdown-existing ($phase)" >&2
-              kill -9 "$app_pid" 2>/dev/null || true
-              exit 1
-            fi
-            wait "$app_pid"
-            echo "Packaged macOS launch + graceful shutdown ($phase) PASSED."
-          }
-
-          run_macos_launch_smoke "install"
-          printf 'preserve-macos-history-v140\n' > "$ISO_DATA/sentinel.txt"
-
-          # Removing GRAVITY.app preserves user data; reinstalling from DMG launches cleanly
-          rm -rf "$INSTALL_DIR/GRAVITY.app"
-          test -f "$ISO_DATA/gravity.db"
-          test -f "$ISO_DATA/sentinel.txt"
-
-          hdiutil attach "$DMG_OUT" -readonly -nobrowse -mountpoint "$MOUNT_DIR"
-          ditto "$MOUNT_DIR/GRAVITY.app" "$INSTALL_DIR/GRAVITY.app"
-          hdiutil detach "$MOUNT_DIR"
-          run_macos_launch_smoke "reinstall"
-          test -f "$ISO_DATA/sentinel.txt"
-
-      - name: Upload macOS ${{ matrix.arch_label }} unsigned DMG artifact
+      - name: Upload Windows x64 unsigned candidate artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: gravity-1.4.0-macos-${{ matrix.arch_label }}-unsigned
-          path: artifacts/macos-${{ matrix.arch_label }}/*
+          name: gravity-1.4.0-windows-x64-unsigned
+          path: artifacts/windows-x64/*
           if-no-files-found: error
