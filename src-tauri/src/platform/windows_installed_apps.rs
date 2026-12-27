@@ -758,7 +758,13 @@ mod winrt_package_manager {
         let Ok(_ro) = RoScope::init(&combase) else {
             return false;
         };
-        activate_package_manager(&combase).is_ok()
+        // Keep the COM interface in a local declared after the apartment guard.
+        // In Rust 2021 a tail-expression Result can outlive the guard, calling
+        // IUnknown::Release after RoUninitialize has torn down the apartment.
+        let Ok(_manager) = activate_package_manager(&combase) else {
+            return false;
+        };
+        true
     }
 }
 

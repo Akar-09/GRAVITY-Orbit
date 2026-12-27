@@ -307,6 +307,19 @@ fn is_ci_environment() -> bool {
         .unwrap_or(false)
 }
 
+// Cargo puts integration fixtures in target/tmp. GRAVITY correctly blocks new
+// files under any tmp component. Keep personal-file fixtures beside that tree
+// on the same volume, in a fresh directory owned by this test only.
+fn disposable_fixture() -> tempfile::TempDir {
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .parent()
+        .expect("Cargo target directory");
+    tempfile::Builder::new()
+        .prefix("gravity-smoke-")
+        .tempdir_in(target)
+        .expect("create isolated fixture beside Cargo tmp")
+}
+
 fn is_under_users_profile(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     lower.contains(r":\users\")
@@ -314,9 +327,7 @@ fn is_under_users_profile(path: &Path) -> bool {
 
 #[test]
 fn native_windows_direct_management_protection_deletion_and_rescan() {
-    let cargo_tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    fs::create_dir_all(&cargo_tmp).expect("mkdir CARGO_TARGET_TMPDIR");
-    let tmp = tempfile::tempdir_in(&cargo_tmp).expect("tempdir in CARGO_TARGET_TMPDIR");
+    let tmp = disposable_fixture();
     let app_data_dir = tmp.path().join("gravity_isolated_data");
     fs::create_dir_all(app_data_dir.join("logs")).expect("mkdir logs");
 
@@ -657,9 +668,7 @@ fn native_windows_direct_management_protection_deletion_and_rescan() {
 #[test]
 fn native_windows_ci_recycle_bin_junction_and_direct_app_uninstall() {
     let ci_strict = is_ci_environment();
-    let cargo_tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    fs::create_dir_all(&cargo_tmp).expect("mkdir CARGO_TARGET_TMPDIR");
-    let tmp = tempfile::tempdir_in(&cargo_tmp).expect("tempdir in CARGO_TARGET_TMPDIR");
+    let tmp = disposable_fixture();
     let app_data_dir = tmp.path().join("gravity_ci_appdata");
     let backing_dir = tmp.path().join("disposable_subst_drive");
     fs::create_dir_all(app_data_dir.join("logs")).expect("mkdir logs");
@@ -740,6 +749,25 @@ fn native_windows_ci_recycle_bin_junction_and_direct_app_uninstall() {
         cleanup.set_safety_env_provider(Arc::new(StaticSafetyEnvProvider::new(env_with_rb)));
 
         let fixed_vol = find_volume_for_path(drives.as_ref(), &fixed_rb_file);
+        // Even in an approved root a fresh temporary file must stay protected.
+        let recent_dir = fixed_rb_dir.join("tmp");
+        fs::create_dir(&recent_dir).expect("create protected temp fixture");
+        let recent_file = recent_dir.join("ci_recycle_verify.bin");
+        fs::write(&recent_file, b"keep").expect("write recent file");
+        let recent_insp = cleanup
+            .inspect_manual_removal_targets(
+                &fixed_vol.volume_id,
+                &[recent_file.display().to_string()],
+                ManualRemovalMode::RecycleBin,
+            )
+            .expect("inspect recent temp file");
+        assert_eq!(recent_insp.removable_count, 0);
+        assert!(recent_insp.session_id.is_empty());
+        assert_eq!(
+            fs::read(&recent_file).expect("read protected file"),
+            b"keep"
+        );
+
         let fixed_rb_insp = cleanup
             .inspect_manual_removal_targets(
                 &fixed_vol.volume_id,
